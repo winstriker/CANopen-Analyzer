@@ -390,6 +390,26 @@ pub fn pdo_points(
     Ok((points.into_iter().flatten().collect(), info))
 }
 
+/// When something started now with this period is first due.
+fn due_after(period_ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(period_ms)
+}
+
+/// Starts or stops job `$id` (0 = all) of `$session.$jobs` (`SdoJob`s or `PdoJob`s), first due one
+/// period from now. Starting needs a connection.
+macro_rules! start_stop {
+    ($session:expr, $jobs:ident, $id:expr, $on:expr) => {{
+        let (s, id, on) = ($session, $id, $on);
+        if on && !s.is_connected() {
+            return Err(NOT_CONNECTED.into());
+        }
+        for j in s.$jobs.iter_mut().filter(|j| j.id == id || id == 0) {
+            (j.active, j.next) = (on, due_after(j.period_ms));
+        }
+        Ok(())
+    }};
+}
+
 /// Decoded value of an OD entry, raw hex if it doesn't decode.
 pub fn od_text(dtype: DataType, raw: &[u8]) -> String {
     decode_value(dtype, raw).unwrap_or_else(|_| hex(raw))
@@ -636,10 +656,9 @@ impl Session {
         payload: Vec<u8>,
         period_ms: u64,
     ) {
-        self.next_id += 1;
-        let period_ms = period_ms.max(1);
+        let (id, period_ms, next) = self.new_job(period_ms);
         self.sdo_jobs.push(SdoJob {
-            id: self.next_id,
+            id,
             op,
             node,
             index,
@@ -654,20 +673,20 @@ impl Session {
             ok: true,
             samples: VecDeque::new(),
             busy: false,
-            next: Instant::now() + Duration::from_millis(period_ms),
+            next,
         });
+    }
+
+    /// Id, period (at least 1 ms) and first due time of a new cyclic job.
+    fn new_job(&mut self, period_ms: u64) -> (u64, u64, Instant) {
+        self.next_id += 1;
+        let period_ms = period_ms.max(1);
+        (self.next_id, period_ms, due_after(period_ms))
     }
 
     /// Starts or stops a job; `id` 0 = every job.
     pub fn set_sdo_job(&mut self, id: u64, on: bool) -> Result<(), String> {
-        if on && !self.is_connected() {
-            return Err(NOT_CONNECTED.into());
-        }
-        for j in self.sdo_jobs.iter_mut().filter(|j| j.id == id || id == 0) {
-            j.active = on;
-            j.next = Instant::now() + Duration::from_millis(j.period_ms);
-        }
-        Ok(())
+        start_stop!(self, sdo_jobs, id, on)
     }
 
     /// Removes a job; a transfer in flight for it is discarded.
@@ -726,29 +745,21 @@ impl Session {
     }
 
     fn push_pdo_job(&mut self, cob: u16, data: Vec<u8>, period_ms: u64) {
-        self.next_id += 1;
-        let period_ms = period_ms.max(1);
+        let (id, period_ms, next) = self.new_job(period_ms);
         self.pdo_jobs.push(PdoJob {
-            id: self.next_id,
+            id,
             cob,
             data,
             period_ms,
             active: self.is_connected(),
             count: 0,
-            next: Instant::now() + Duration::from_millis(period_ms),
+            next,
         });
     }
 
-    /// `id` 0 = every job.
+    /// Starts or stops a cyclic PDO; `id` 0 = every job.
     pub fn set_pdo_job(&mut self, id: u64, on: bool) -> Result<(), String> {
-        if on && !self.is_connected() {
-            return Err(NOT_CONNECTED.into());
-        }
-        for j in self.pdo_jobs.iter_mut().filter(|j| j.id == id || id == 0) {
-            j.active = on;
-            j.next = Instant::now() + Duration::from_millis(j.period_ms);
-        }
-        Ok(())
+        start_stop!(self, pdo_jobs, id, on)
     }
 
     /// Removes a cyclic PDO.
@@ -780,7 +791,7 @@ impl Session {
             return Err(NOT_CONNECTED.into());
         }
         self.sync_on = on;
-        self.next_sync = Some(Instant::now() + Duration::from_millis(self.nmt.sync_period_ms.max(1)));
+        self.next_sync = Some(due_after(self.nmt.sync_period_ms.max(1)));
         Ok(())
     }
 
@@ -1104,6 +1115,29 @@ mod tests {
         let j = &s.sdo_jobs[0];
         assert!(!j.active && !j.busy);
         assert_eq!(s.messages, [format!("SDO 1008:00 stopped: {SDO_WORKER_STOPPED}")]);
+    }
+
+    #[test]
+    fn start_and_stop_jobs() {
+        let mut s = Session::new();
+        s.add_pdo_job().unwrap();
+        s.add_pdo_job().unwrap();
+        s.add_sdo_job(Op::Read).unwrap();
+        let (a, b) = (s.pdo_jobs[0].id, s.pdo_jobs[1].id);
+        assert!(s.sdo_jobs[0].id > b && s.pdo_jobs.iter().all(|j| !j.active)); // not connected: added stopped
+        assert_eq!(s.set_pdo_job(a, true), Err(NOT_CONNECTED.into()));
+        s.conn.channel = "session-jobs".into();
+        s.conn.emulator = false;
+        s.connect().unwrap();
+        s.set_pdo_job(b, true).unwrap();
+        assert_eq!(s.pdo_jobs.iter().map(|j| j.active).collect::<Vec<_>>(), [false, true]);
+        s.set_pdo_job(0, true).unwrap();
+        s.set_sdo_job(0, true).unwrap();
+        assert!(s.pdo_jobs.iter().all(|j| j.active) && s.sdo_jobs[0].active);
+        s.set_pdo_job(a, false).unwrap(); // stopping works by id too and needs no connection check
+        assert_eq!(s.pdo_jobs.iter().map(|j| j.active).collect::<Vec<_>>(), [false, true]);
+        let due = s.pdo_jobs[1].next.duration_since(Instant::now());
+        assert!(due <= Duration::from_millis(s.pdo.period_ms));
     }
 
     #[test]

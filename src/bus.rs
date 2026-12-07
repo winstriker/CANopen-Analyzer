@@ -13,32 +13,42 @@ pub const BITRATES: [u32; 9] = [
     10_000, 20_000, 50_000, 100_000, 125_000, 250_000, 500_000, 800_000, 1_000_000,
 ];
 
+/// Every interface `CanBus::open` knows, in menu order: (name, usual channel, bitrate set by the app).
+/// Virtual buses have no bitrate; socketcan's is set with `ip link`. Socketcan is Linux only.
+const INTERFACES: [(&str, &str, bool); 5] = [
+    ("virtual", "local", false),
+    ("socketcan", "can0", false),
+    ("udp_multicast", "239.74.163.2", false),
+    ("pcan", "PCAN_USBBUS1", true),
+    (
+        "slcan",
+        if cfg!(windows) {
+            "COM3"
+        } else if cfg!(target_os = "macos") {
+            "/dev/tty.usbmodem1"
+        } else {
+            "/dev/ttyACM0"
+        },
+        true,
+    ),
+];
+
 /// Interface names `CanBus::open` accepts on this OS.
 pub fn interfaces() -> Vec<&'static str> {
-    let mut list = vec!["virtual", "udp_multicast", "pcan", "slcan"];
-    if cfg!(target_os = "linux") {
-        list.insert(1, "socketcan");
-    }
-    list
+    (INTERFACES.iter())
+        .filter(|i| i.0 != "socketcan" || cfg!(target_os = "linux"))
+        .map(|i| i.0)
+        .collect()
 }
 
 /// Usual channel name for an interface, "" if unknown.
 pub fn default_channel(iface: &str) -> &'static str {
-    match iface {
-        "virtual" => "local",
-        "socketcan" => "can0",
-        "pcan" => "PCAN_USBBUS1",
-        "slcan" if cfg!(windows) => "COM3",
-        "slcan" if cfg!(target_os = "macos") => "/dev/tty.usbmodem1",
-        "slcan" => "/dev/ttyACM0",
-        "udp_multicast" => "239.74.163.2",
-        _ => "",
-    }
+    INTERFACES.iter().find(|i| i.0 == iface).map_or("", |i| i.1)
 }
 
-/// Interfaces where the bitrate is set by the app (virtual buses have none, socketcan uses `ip link`).
+/// Interfaces where the bitrate is set by the app.
 pub fn has_bitrate(iface: &str) -> bool {
-    matches!(iface, "pcan" | "slcan")
+    INTERFACES.iter().any(|i| i.0 == iface && i.2)
 }
 
 /// A standard 11-bit CAN frame, received or sent.
@@ -610,6 +620,36 @@ mod tests {
         assert_eq!(slcan_parse(b"T000001852AABB"), None);
         assert_eq!(slcan_parse(b"z"), None);
         assert_eq!(slcan_parse(b"t18"), None);
+    }
+
+    #[test]
+    fn interface_table() {
+        let mut want = vec!["virtual", "udp_multicast", "pcan", "slcan"];
+        if cfg!(target_os = "linux") {
+            want.insert(1, "socketcan");
+        }
+        assert_eq!(interfaces(), want);
+        let channels = ["local", "can0", "239.74.163.2", "PCAN_USBBUS1"];
+        for (iface, channel) in ["virtual", "socketcan", "udp_multicast", "pcan"]
+            .into_iter()
+            .zip(channels)
+        {
+            assert_eq!(default_channel(iface), channel);
+        }
+        let slcan = if cfg!(windows) {
+            "COM3"
+        } else if cfg!(target_os = "macos") {
+            "/dev/tty.usbmodem1"
+        } else {
+            "/dev/ttyACM0"
+        };
+        assert_eq!(default_channel("slcan"), slcan);
+        assert_eq!(default_channel("kvaser"), "");
+        let with_bitrate: Vec<_> = ["virtual", "socketcan", "udp_multicast", "pcan", "slcan", "x"]
+            .into_iter()
+            .filter(|i| has_bitrate(i))
+            .collect();
+        assert_eq!(with_bitrate, ["pcan", "slcan"]);
     }
 
     #[test]
