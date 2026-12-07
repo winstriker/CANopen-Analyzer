@@ -443,7 +443,7 @@ impl Main {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(1)).await;
-                if this.update_in(cx, |m, window, cx| m.tick(window, cx)).is_err() {
+                if Self::in_window(&this, cx, |m, window, cx| m.tick(window, cx)).is_none() {
                     break;
                 }
             }
@@ -497,9 +497,9 @@ impl Main {
                     cx.notify()
                 });
                 wait(1500).await;
-                let _ = this.update_in(cx, |_, window, _| shot(window, format!("{prefix}-{name}.png")));
+                let _ = Self::in_window(&this, cx, |_, window, _| shot(window, format!("{prefix}-{name}.png")));
             }
-            let _ = this.update_in(cx, |m, window, cx| {
+            let _ = Self::in_window(&this, cx, |m, window, cx| {
                 m.s.disconnect();
                 m.s.conn.mode = Mode::Slave;
                 let r = m.s.connect();
@@ -509,7 +509,9 @@ impl Main {
                 m.report(r, window, cx);
             });
             wait(1500).await;
-            let _ = this.update_in(cx, |_, window, _| shot(window, format!("{prefix}-dictionary.png")));
+            let _ = Self::in_window(&this, cx, |_, window, _| {
+                shot(window, format!("{prefix}-dictionary.png"))
+            });
             let _ = this.update(cx, |m, cx| m.open_plot(PlotTarget::Pdo(0x181), cx));
             wait(1500).await;
             let _ = this.update(cx, |m, cx| {
@@ -527,6 +529,18 @@ impl Main {
             let _ = cx.update(|_, cx| cx.quit());
         })
         .detach();
+    }
+
+    /// Runs `f` in the main window from a `spawn_in(window, ..)` task. Not `WeakEntity::update_in`: that uses
+    /// the last window that rendered `Main`, which is a plot window while one is open, and none once it closes.
+    fn in_window<R>(
+        this: &WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R,
+    ) -> Option<R> {
+        cx.update(|window, cx| this.update(cx, |m, cx| f(m, window, cx)).ok())
+            .ok()
+            .flatten()
     }
 
     fn field(&self, f: F) -> &Entity<InputState> {
@@ -641,7 +655,7 @@ impl Main {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            let _ = this.update_in(cx, |m, window, cx| {
+            let _ = Self::in_window(&this, cx, |m, window, cx| {
                 let r = std::fs::read_to_string(&path)
                     .map_err(|e| e.to_string())
                     .and_then(|json| m.s.load_json(&json));
@@ -676,7 +690,7 @@ impl Main {
             if path.extension().is_none_or(|e| e != EXT) {
                 path.as_mut_os_string().push(format!(".{EXT}"));
             }
-            let _ = this.update_in(cx, |m, window, cx| {
+            let _ = Self::in_window(&this, cx, |m, window, cx| {
                 let r = std::fs::write(&path, m.s.to_json()).map_err(|e| e.to_string());
                 if r.is_ok() {
                     window.push_notification(Notification::new().message(format!("Saved {}", path.display())), cx);
@@ -689,8 +703,9 @@ impl Main {
     }
 
     fn open_plot(&mut self, target: PlotTarget, cx: &mut Context<Self>) {
+        // Forget closed windows; bring an open one for this target to the front
         self.plots
-            .retain(|(t, handle)| *t != target || handle.update(cx, |_, window, _| window.activate_window()).is_err());
+            .retain(|(t, handle)| *t != target || handle.update(cx, |_, window, _| window.activate_window()).is_ok());
         if self.plots.iter().any(|(t, _)| *t == target) {
             return;
         }
@@ -2650,6 +2665,57 @@ mod tests {
         click(handle, cx, "reset-zoom");
         assert_eq!(ranges(cx), [1000.0, 1011.0, -10.0, 210.0]);
         cx.update(|cx| assert!(plot.read(cx).y_min.read(cx).value().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    async fn plot_reopens_after_close(cx: &mut TestAppContext) {
+        use canopen_transceiver::session::RxPdo;
+
+        use super::PlotTarget;
+        cx.update(gpui_kit::init);
+        cx.update(super::init);
+        let (_, main) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Main::new(window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let open = |cx: &mut TestAppContext| {
+            main.update(cx, |m, cx| m.open_plot(PlotTarget::Pdo(0x181), cx));
+            cx.run_until_parked();
+            cx.update(|cx| main.read(cx).plots.iter().map(|(_, h)| *h).collect::<Vec<_>>())
+        };
+        cx.update(|cx| {
+            main.update(cx, |m, _| {
+                let pdo = RxPdo {
+                    data: vec![0; 4],
+                    count: 0,
+                    period_ms: None,
+                    last: 0.0,
+                    history: Default::default(),
+                };
+                m.s.pdos.insert(0x181, pdo);
+            })
+        });
+        let first = open(cx);
+        assert_eq!(first.len(), 1);
+        assert_eq!(open(cx), first); // already open: just brought to front
+        // Draw the plot (it reads Main), then close it: the main window's 1 ms timer must keep polling
+        cx.update_window(first[0], |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.update_window(first[0], |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        main.update(cx, |m, _| m.s.messages.push("after close".into()));
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        cx.update(|cx| assert!(main.read(cx).s.messages.is_empty(), "tick stopped"));
+        let second = open(cx);
+        assert_eq!(second.len(), 1);
+        assert_ne!(second, first);
+        assert!(cx.update_window(second[0], |_, _, _| ()).is_ok());
     }
 
     #[gpui_kit::test]
