@@ -1,0 +1,345 @@
+//! UI integration test: real clicks and typing in a headless window, checked against the session.
+use std::time::{Duration, Instant};
+
+use canopen_transceiver::session::Op;
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
+};
+
+use super::{F, Main};
+
+fn field(f: F) -> (&'static str, usize) {
+    ("field", f as usize)
+}
+
+/// Polls the session until `done` (the 1 ms UI timer doesn't run on the test clock; the bus threads do).
+fn wait(cx: &mut TestAppContext, main: &Entity<Main>, done: impl Fn(&Main) -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if cx.update(|cx| {
+            main.update(cx, |m, _| {
+                m.s.poll();
+                done(m)
+            })
+        }) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+fn type_into(handle: AnyWindowHandle, cx: &mut TestAppContext, f: F, text: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(field(f), cx);
+        window.press("secondary-a", cx);
+        window.input(text, cx);
+    })
+    .unwrap();
+}
+
+fn click(handle: AnyWindowHandle, cx: &mut TestAppContext, id: &'static str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    let bounds = Bounds::new(Default::default(), size(px(1280.), px(900.)));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let (handle, main) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Main::new(window, cx))))
+        .await
+        .expect("open window");
+
+    // Connect on a channel of our own, with the emulator (default node 1)
+    let channel = format!("ui-test-{}", std::process::id());
+    type_into(handle, cx, F::Channel, &channel);
+    click(handle, cx, "connect");
+    cx.update(|cx| {
+        let s = &main.read(cx).s;
+        assert!(s.is_connected() && s.emulator().is_some());
+        assert_eq!(s.conn.channel, channel);
+    });
+
+    // Read the device name (segmented upload)
+    click(handle, cx, "read");
+    assert!(wait(cx, &main, |m| m.s.sdo_log.len() == 1));
+    cx.update(|cx| assert!(main.read(cx).s.sdo_log[0].result.starts_with("CANopen Emulator")));
+
+    // Write a string with Enter in the value field, then read it back
+    type_into(handle, cx, F::SdoIndex, "0x2002");
+    type_into(handle, cx, F::SdoValue, "from the UI");
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    assert!(wait(cx, &main, |m| m.s.sdo_log.len() == 2));
+    click(handle, cx, "read");
+    assert!(wait(cx, &main, |m| m.s.sdo_log.len() == 3));
+    cx.update(|cx| {
+        let log = &main.read(cx).s.sdo_log;
+        assert!(log[1].result.starts_with("OK") && log[0].result.starts_with("from the UI"));
+    });
+
+    // An invalid index is rejected: nothing is sent or scheduled
+    type_into(handle, cx, F::SdoIndex, "zz");
+    click(handle, cx, "read");
+    click(handle, cx, "cyc-read");
+    cx.update(|cx| {
+        let s = &main.read(cx).s;
+        assert!(s.sdo_log.len() == 3 && !s.sdo_busy && s.sdo_jobs.is_empty());
+    });
+
+    // A cyclic read from the form
+    type_into(handle, cx, F::SdoIndex, "0x1017");
+    type_into(handle, cx, F::SdoPeriod, "20");
+    click(handle, cx, "cyc-read");
+    assert!(wait(cx, &main, |m| m.s.sdo_jobs.first().is_some_and(|j| j.count >= 3)));
+    cx.update(|cx| {
+        let j = &main.read(cx).s.sdo_jobs[0];
+        assert_eq!((j.op, j.index, j.period_ms, j.active), (Op::Read, 0x1017, 20, true));
+    });
+
+    // Network tab: NMT start, then the emulator's TPDO1 shows up
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("pages").click(2usize, cx);
+        window.render_frame(cx);
+        window.click(("nmt", 1u32), cx);
+    })
+    .unwrap();
+    assert!(wait(cx, &main, |m| m.s.pdos.contains_key(&0x181)));
+
+    // PDO tab: send an RPDO1 built from the preset and node
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("pages").click(1usize, cx);
+    })
+    .unwrap();
+    type_into(handle, cx, F::PdoData, "01 02 03");
+    click(handle, cx, "pdo-send");
+    assert!(wait(cx, &main, |m| m
+        .s
+        .trace
+        .iter()
+        .any(|f| !f.rx && f.cob_id == 0x201 && f.data == [1, 2, 3])));
+
+    // Disconnect stops everything
+    click(handle, cx, "connect");
+    cx.update(|cx| {
+        let s = &main.read(cx).s;
+        assert!(!s.is_connected() && s.sdo_jobs.iter().all(|j| !j.active));
+    });
+}
+
+#[test]
+fn axis_ticks_and_ranges() {
+    use super::plot::{plot_ranges, ticks};
+    assert_eq!(ticks(0.0, 10.0, 5, false), (vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0], 2.0));
+    assert_eq!(ticks(100.3, 160.0, 4, true), (vec![105.0, 120.0, 135.0, 150.0], 15.0));
+    assert_eq!(ticks(0.0, 0.9, 3, true).1, 0.5); // sub-second: decimal steps
+    assert_eq!(ticks(5.0, 5.0, 3, false).0, vec![5.0]);
+    let pts = [(10.0, 0.0), (20.0, 100.0), (30.0, 50.0)];
+    assert_eq!(plot_ranges(&pts, None, (None, None)), [10.0, 30.0, -5.0, 105.0]);
+    // Zoom limits the auto scale to the visible points
+    assert_eq!(
+        plot_ranges(&pts, Some((25.0, 35.0)), (None, None)),
+        [25.0, 35.0, 49.0, 51.0]
+    );
+    assert_eq!(plot_ranges(&pts, None, (Some(-1.0), None)), [10.0, 30.0, -1.0, 105.0]);
+    assert_eq!(plot_ranges(&pts, None, (Some(200.0), None))[2..], [-5.0, 105.0]); // min >= max: ignored
+    assert_eq!(plot_ranges(&[(7.0, 3.0)], None, (None, None)), [6.5, 7.5, 2.0, 4.0]);
+}
+
+#[gpui_kit::test]
+async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
+    use canopen_transceiver::session::RxPdo;
+
+    use super::{PlotTarget, PlotView};
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    let options = || WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Default::default(),
+            size(px(760.), px(460.)),
+        ))),
+        ..Default::default()
+    };
+    let (_, main) = cx
+        .update(|cx| gpui_kit::open_window(options(), cx, |window, cx| cx.new(|cx| Main::new(window, cx))))
+        .await
+        .unwrap();
+    let history = (0..=10).map(|i| (1000.0 + i as f64, vec![i * 10, 0, 0, 0])).collect();
+    cx.update(|cx| {
+        main.update(cx, |m, _| {
+            let pdo = RxPdo {
+                data: vec![0; 4],
+                count: 11,
+                period_ms: None,
+                last: 1010.0,
+                history,
+            };
+            m.s.pdos.insert(0x181, pdo);
+        })
+    });
+    let m = main.clone();
+    let (handle, plot) = cx
+        .update(|cx| {
+            gpui_kit::open_window(options(), cx, move |window, cx| {
+                cx.new(|cx| PlotView::new(m, PlotTarget::Pdo(0x181), 4, window, cx))
+            })
+        })
+        .await
+        .unwrap();
+    let ranges = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.update(|cx| plot.read(cx).ranges)
+    };
+    let push = |cx: &mut TestAppContext, ts: f64, v: u8| {
+        cx.update(|cx| {
+            main.update(cx, |m, _| {
+                m.s.pdos
+                    .get_mut(&0x181)
+                    .unwrap()
+                    .history
+                    .push_back((ts, vec![v, 0, 0, 0]))
+            })
+        })
+    };
+    assert_eq!(ranges(cx), [1000.0, 1010.0, -5.0, 105.0]);
+
+    // Paused: new frames don't show until Resume
+    click(handle, cx, "pause");
+    push(cx, 1011.0, 200);
+    assert_eq!(ranges(cx)[1], 1010.0);
+    click(handle, cx, "pause");
+    assert_eq!(ranges(cx), [1000.0, 1011.0, -10.0, 210.0]);
+
+    // Manual vertical scale
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("y-min", cx);
+        window.input("-20", cx);
+    })
+    .unwrap();
+    assert_eq!(ranges(cx)[2..], [-20.0, 210.0]);
+
+    // Drag a rectangle over the middle half: zoom into it on both axes
+    let area = cx.update(|cx| plot.read(cx).area.get());
+    let at = |fx: f32, fy: f32| gpui_kit::point(area.left() + area.size.width * fx, area.top() + area.size.height * fy);
+    cx.update_window(handle, |_, window, cx| window.drag(at(0.25, 0.25), at(0.75, 0.75), cx))
+        .unwrap();
+    let [x0, x1, y0, y1] = ranges(cx);
+    let near = |a: f64, b: f64| (a - b).abs() < 0.05;
+    assert!(near(x0, 1002.75) && near(x1, 1008.25), "{x0} {x1}");
+    assert!(near(y0, 37.5) && near(y1, 152.5), "{y0} {y1}");
+
+    // Reset zoom: back to automatic on both axes
+    click(handle, cx, "reset-zoom");
+    assert_eq!(ranges(cx), [1000.0, 1011.0, -10.0, 210.0]);
+    cx.update(|cx| assert!(plot.read(cx).y_min.read(cx).value().is_empty()));
+}
+
+#[gpui_kit::test]
+async fn plot_reopens_after_close(cx: &mut TestAppContext) {
+    use canopen_transceiver::session::RxPdo;
+
+    use super::PlotTarget;
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    let (_, main) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Main::new(window, cx))
+            })
+        })
+        .await
+        .unwrap();
+    let open = |cx: &mut TestAppContext| {
+        main.update(cx, |m, cx| m.open_plot(PlotTarget::Pdo(0x181), cx));
+        cx.run_until_parked();
+        cx.update(|cx| main.read(cx).plots.iter().map(|(_, h)| *h).collect::<Vec<_>>())
+    };
+    cx.update(|cx| {
+        main.update(cx, |m, _| {
+            let pdo = RxPdo {
+                data: vec![0; 4],
+                count: 0,
+                period_ms: None,
+                last: 0.0,
+                history: Default::default(),
+            };
+            m.s.pdos.insert(0x181, pdo);
+        })
+    });
+    let first = open(cx);
+    assert_eq!(first.len(), 1);
+    assert_eq!(open(cx), first); // already open: just brought to front
+    // Draw the plot (it reads Main), then close it: the main window's 1 ms timer must keep polling
+    cx.update_window(first[0], |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update_window(first[0], |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    main.update(cx, |m, _| m.s.messages.push("after close".into()));
+    cx.executor().advance_clock(Duration::from_millis(10));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(main.read(cx).s.messages.is_empty(), "tick stopped"));
+    let second = open(cx);
+    assert_eq!(second.len(), 1);
+    assert_ne!(second, first);
+    assert!(cx.update_window(second[0], |_, _, _| ()).is_ok());
+}
+
+#[gpui_kit::test]
+async fn preferences_switch_themes(cx: &mut TestAppContext) {
+    use gpui_kit::component::{ActiveTheme as _, ThemeRegistry};
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    cx.update(|cx| {
+        let names: Vec<String> = ThemeRegistry::global(cx)
+            .sorted_themes()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for name in ["Default Light", "Default Dark", "Paper", "Mint", "Graphite", "Ocean"] {
+            assert!(names.iter().any(|n| n == name), "missing theme {name}");
+        }
+        // Every theme applies, with its own mode and colors
+        let mut backgrounds = Vec::new();
+        for name in &names {
+            super::prefs::set_theme(name.clone(), cx);
+            let theme = cx.theme();
+            assert_eq!(theme.theme_name().as_ref(), name.as_str());
+            assert_eq!(
+                theme.is_dark(),
+                name == "Default Dark" || name == "Graphite" || name == "Ocean"
+            );
+            backgrounds.push(theme.background);
+        }
+        backgrounds.dedup();
+        assert_eq!(backgrounds.len(), names.len());
+        // System: back to the default theme for the system's appearance
+        super::prefs::set_theme(String::new(), cx);
+        assert!(cx.theme().theme_name().starts_with("Default "));
+    });
+
+    // The menu action opens one preferences window, a second one only focuses it
+    let count = |cx: &mut TestAppContext| cx.update(|cx| cx.windows().len());
+    cx.update(|cx| cx.dispatch_action(&super::OpenPreferences));
+    cx.run_until_parked();
+    assert_eq!(count(cx), 1);
+    cx.update(|cx| cx.dispatch_action(&super::OpenPreferences));
+    cx.run_until_parked();
+    assert_eq!(count(cx), 1);
+}

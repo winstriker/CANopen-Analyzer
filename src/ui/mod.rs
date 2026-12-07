@@ -1,0 +1,885 @@
+//! The window: a thin view over `Session`, which holds all state and logic.
+
+mod dictionary;
+mod network;
+mod pdo;
+mod plot;
+mod prefs;
+mod sdo;
+#[cfg(test)]
+mod tests;
+mod trace;
+mod widgets;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use canopen_transceiver::bus::{BITRATES, default_channel, has_bitrate, interfaces};
+use canopen_transceiver::protocol::*;
+use canopen_transceiver::session::*;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{
+    ActiveTheme, Disableable, IconName, Sizable, Theme, ThemeRegistry, WindowExt, h_flex, resizable_panel, v_flex,
+    v_resizable,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use plot::PlotView;
+#[cfg(feature = "screenshot")]
+use prefs::PrefsWindow;
+use prefs::{Prefs, apply_theme, open_preferences};
+use widgets::*;
+
+gpui_kit::actions!(
+    canopen,
+    [NewWorkspace, OpenWorkspace, SaveWorkspace, OpenPreferences, Quit]
+);
+
+const EXT: &str = "canworkspace";
+
+pub fn init(cx: &mut App) {
+    let [n, o, s, p, q] = if cfg!(target_os = "macos") {
+        ["cmd-n", "cmd-o", "cmd-s", "cmd-,", "cmd-q"]
+    } else {
+        ["ctrl-n", "ctrl-o", "ctrl-s", "ctrl-,", "ctrl-q"]
+    };
+    cx.bind_keys([
+        KeyBinding::new(n, NewWorkspace, None),
+        KeyBinding::new(o, OpenWorkspace, None),
+        KeyBinding::new(s, SaveWorkspace, None),
+        KeyBinding::new(p, OpenPreferences, None),
+        KeyBinding::new(q, Quit, None),
+    ]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &OpenPreferences, cx| open_preferences(cx));
+    cx.set_menus([
+        Menu::new("CANopen Transceiver").items([
+            MenuItem::action("Preferences…", OpenPreferences),
+            MenuItem::separator(),
+            MenuItem::action("Quit", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("New Workspace", NewWorkspace),
+            MenuItem::action("Open Workspace…", OpenWorkspace),
+            MenuItem::action("Save Workspace As…", SaveWorkspace),
+        ]),
+    ]);
+    ThemeRegistry::global_mut(cx)
+        .load_themes_from_str(include_str!("../../assets/themes.json"))
+        .expect("bundled themes");
+    let prefs = config_path("preferences.json")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    cx.set_global::<Prefs>(prefs);
+    apply_theme(cx);
+}
+
+/// A file in the app's config dir (none under tests, so they never touch the user's files).
+fn config_path(name: &str) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(dirs::config_dir()?.join("CanOpenTransceiver").join(name))
+}
+
+fn autosave_path() -> Option<PathBuf> {
+    config_path(&format!("autosave.{EXT}"))
+}
+
+/// Wall-clock time of a frame timestamp, "12:34:56.789".
+pub fn clock(ts: f64) -> String {
+    let Ok(t) = jiff::Timestamp::from_nanosecond((ts * 1e9) as i128) else {
+        return String::new();
+    };
+    let z = t.to_zoned_datetime(jiff::tz::TimeZone::system());
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        z.hour(),
+        z.minute(),
+        z.second(),
+        z.millisecond()
+    )
+}
+
+/// Integer in lo..=hi, or None.
+fn num<T: TryFrom<i128>>(text: &str, lo: i128, hi: i128) -> Option<T> {
+    parse_int(text)
+        .ok()
+        .filter(|v| (lo..=hi).contains(v))
+        .and_then(|v| T::try_from(v).ok())
+}
+
+// ---------------------------------------------------------------- text fields bound to the session
+
+#[derive(Clone, Copy)]
+enum F {
+    Channel,
+    SlaveNode,
+    EmuNode,
+    SdoNode,
+    SdoIndex,
+    SdoSub,
+    SdoValue,
+    SdoTimeout,
+    SdoPeriod,
+    PdoNode,
+    PdoCob,
+    PdoData,
+    PdoPeriod,
+    NmtNode,
+    SyncPeriod,
+    TraceFilter,
+    OdValue,
+}
+
+type Get = fn(&Session) -> String;
+type Set = fn(&mut Session, &str);
+
+/// (placeholder, read from session, write to session), in `F` order.
+fn bindings() -> [(&'static str, Get, Set); 17] {
+    [
+        ("Channel", |s| s.conn.channel.clone(), |s, v| s.conn.channel = v.into()),
+        (
+            "1",
+            |s| s.conn.slave_node.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 127) {
+                    s.conn.slave_node = n;
+                    s.update_pdo_cob();
+                }
+            },
+        ),
+        (
+            "1",
+            |s| s.conn.emu_node.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 127) {
+                    s.conn.emu_node = n
+                }
+            },
+        ),
+        (
+            "1",
+            |s| s.sdo.node.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 127) {
+                    s.sdo.node = n
+                }
+            },
+        ),
+        ("0x1008", |s| s.sdo.index.clone(), |s, v| s.sdo.index = v.into()),
+        ("0x00", |s| s.sdo.sub.clone(), |s, v| s.sdo.sub = v.into()),
+        (
+            "Number, 0x…, text or hex bytes",
+            |s| s.sdo.value.clone(),
+            |s, v| s.sdo.value = v.into(),
+        ),
+        (
+            "1000",
+            |s| s.sdo.timeout_ms.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 50, 10_000) {
+                    s.set_sdo_timeout(n)
+                }
+            },
+        ),
+        (
+            "1000",
+            |s| s.sdo.period_ms.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 3_600_000) {
+                    s.sdo.period_ms = n
+                }
+            },
+        ),
+        (
+            "1",
+            |s| s.pdo.node.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 127) {
+                    s.pdo.node = n;
+                    s.update_pdo_cob();
+                }
+            },
+        ),
+        (
+            "0x201",
+            |s| s.pdo.cob.clone(),
+            |s, v| {
+                s.pdo.cob = v.into();
+                s.pdo_preset = None;
+            },
+        ),
+        (
+            "Up to 8 hex bytes",
+            |s| s.pdo.data.clone(),
+            |s, v| s.pdo.data = v.into(),
+        ),
+        (
+            "100",
+            |s| s.pdo.period_ms.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 60_000) {
+                    s.pdo.period_ms = n
+                }
+            },
+        ),
+        (
+            "1",
+            |s| s.nmt.node.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 127) {
+                    s.nmt.node = n
+                }
+            },
+        ),
+        (
+            "1000",
+            |s| s.nmt.sync_period_ms.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 60_000) {
+                    s.nmt.sync_period_ms = n
+                }
+            },
+        ),
+        (
+            "Filter: 185 705 SDO PDO…",
+            |s| s.trace_filter.clone(),
+            |s, v| s.trace_filter = v.into(),
+        ),
+        ("New value", |s| s.od_value.clone(), |s, v| s.od_value = v.into()),
+    ]
+}
+
+struct Field {
+    state: Entity<InputState>,
+    get: Get,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Sdo,
+    Pdo,
+    Network,
+    Dictionary,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PlotTarget {
+    Sdo(u64),
+    Pdo(u16),
+}
+
+pub struct Main {
+    s: Session,
+    fields: Vec<Field>,
+    page: Page,
+    autoscroll: bool,
+    trace_rows: Vec<usize>, // indexes of the trace frames that pass the filter
+    trace_scroll: UniformListScrollHandle,
+    plots: Vec<(PlotTarget, AnyWindowHandle)>,
+    workspace_path: Option<PathBuf>,
+    dirty: bool,
+    last_notify: Instant,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl Main {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut s = Session::new();
+        if let Some(json) = autosave_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            let _ = s.load_json(&json); // a corrupt autosave must not block startup
+        }
+        let mut subs = Vec::new();
+        let fields = bindings()
+            .into_iter()
+            .map(|(placeholder, get, set)| {
+                let value = get(&s);
+                let state = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(value)
+                });
+                subs.push(cx.subscribe_in(
+                    &state,
+                    window,
+                    move |m: &mut Main, state, ev: &InputEvent, window, cx| {
+                        match ev {
+                            InputEvent::Change => {
+                                set(&mut m.s, &state.read(cx).value());
+                                m.sync_fields(false, window, cx);
+                            }
+                            InputEvent::Blur => m.sync_fields(false, window, cx),
+                            InputEvent::PressEnter { .. } => m.on_enter(state.entity_id(), window, cx),
+                            _ => {}
+                        }
+                        cx.notify();
+                    },
+                ));
+                Field { state, get }
+            })
+            .collect();
+        subs.push(cx.observe_window_appearance(window, |_, window, cx| {
+            if cx.global::<Prefs>().theme.is_empty() {
+                Theme::sync_system_appearance(Some(window), cx);
+            }
+        }));
+        subs.push(cx.on_app_quit(|m: &mut Main, _| {
+            m.save_autosave();
+            async {}
+        }));
+        // shortcut: cyclic frames are timed by this UI-thread timer (like the Python version's QTimers), so they
+        // jitter while a frame renders; move `Session::poll` to its own thread if sub-ms periods must hold.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(1)).await;
+                if Self::in_window(&this, cx, |m, window, cx| m.tick(window, cx)).is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let mut main = Self {
+            s,
+            fields,
+            page: Page::Sdo,
+            autoscroll: true,
+            trace_rows: Vec::new(),
+            trace_scroll: UniformListScrollHandle::new(),
+            plots: Vec::new(),
+            workspace_path: None,
+            dirty: false,
+            last_notify: Instant::now(),
+            focus,
+            _subs: subs,
+        };
+        main.fix_page();
+        main
+    }
+
+    /// Saves `<prefix>-<name>.png` of every page, a plot and the preferences (master, then slave mode), then quits.
+    /// For checking the UI by eye, locally or from CI.
+    #[cfg(feature = "screenshot")]
+    pub fn screenshot_tour(&mut self, prefix: String, window: &mut Window, cx: &mut Context<Self>) {
+        fn shot(window: &mut Window, path: String) {
+            if let Err(e) = window
+                .render_to_image()
+                .map_err(|e| e.to_string())
+                .and_then(|i| i.save(&path).map_err(|e| e.to_string()))
+            {
+                eprintln!("screenshot {path} failed: {e}");
+            }
+        }
+        let r = self.s.connect();
+        self.report(r, window, cx);
+        let _ = self.s.send_nmt(0x01);
+        let _ = self.s.sdo_transfer(Op::Read);
+        let _ = self.s.add_sdo_job(Op::Read);
+        let _ = self.s.add_pdo_job();
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let wait = |ms| executor.timer(Duration::from_millis(ms));
+            for (page, name) in [(Page::Sdo, "sdo"), (Page::Pdo, "pdo"), (Page::Network, "network")] {
+                let _ = this.update(cx, |m, cx| {
+                    m.page = page;
+                    cx.notify()
+                });
+                wait(1500).await;
+                let _ = Self::in_window(&this, cx, |_, window, _| shot(window, format!("{prefix}-{name}.png")));
+            }
+            let _ = Self::in_window(&this, cx, |m, window, cx| {
+                m.s.disconnect();
+                m.s.conn.mode = Mode::Slave;
+                let r = m.s.connect();
+                m.s.od_select((0x2001, 0));
+                m.page = Page::Dictionary;
+                m.sync_fields(true, window, cx);
+                m.report(r, window, cx);
+            });
+            wait(1500).await;
+            let _ = Self::in_window(&this, cx, |_, window, _| {
+                shot(window, format!("{prefix}-dictionary.png"))
+            });
+            let _ = this.update(cx, |m, cx| m.open_plot(PlotTarget::Pdo(0x181), cx));
+            wait(1500).await;
+            let _ = this.update(cx, |m, cx| {
+                if let Some((_, handle)) = m.plots.first() {
+                    let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-plot.png")));
+                }
+            });
+            let _ = cx.update(|_, cx| open_preferences(cx));
+            wait(1500).await;
+            let _ = cx.update(|_, cx| {
+                if let Some(&PrefsWindow(handle)) = cx.try_global::<PrefsWindow>() {
+                    let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-preferences.png")));
+                }
+            });
+            let _ = cx.update(|_, cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// Runs `f` in the main window from a `spawn_in(window, ..)` task. Not `WeakEntity::update_in`: that uses
+    /// the last window that rendered `Main`, which is a plot window while one is open, and none once it closes.
+    fn in_window<R>(
+        this: &WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R,
+    ) -> Option<R> {
+        cx.update(|window, cx| this.update(cx, |m, cx| f(m, window, cx)).ok())
+            .ok()
+            .flatten()
+    }
+
+    fn field(&self, f: F) -> &Entity<InputState> {
+        &self.fields[f as usize].state
+    }
+
+    fn input(&self, f: F) -> Input {
+        Input::new(self.field(f)).id(("field", f as usize))
+    }
+
+    /// Writes session values into the inputs that differ (all of them if `force`, else the unfocused ones).
+    fn sync_fields(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        for f in &self.fields {
+            let want = (f.get)(&self.s);
+            let input = f.state.read(cx);
+            if input.value() != want && (force || !input.focus_handle(cx).is_focused(window)) {
+                f.state.update(cx, |state, cx| state.set_value(want, window, cx));
+            }
+        }
+    }
+
+    fn on_enter(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let r = if id == self.field(F::SdoValue).entity_id() {
+            self.s.sdo_transfer(Op::Write)
+        } else if id == self.field(F::PdoData).entity_id() {
+            self.s.send_pdo()
+        } else if id == self.field(F::OdValue).entity_id() {
+            self.s.od_set()
+        } else {
+            Ok(())
+        };
+        self.report(r, window, cx);
+    }
+
+    fn report(&mut self, r: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = r {
+            window.push_notification(Notification::error(e), cx);
+        }
+        cx.notify();
+    }
+
+    /// A click or change listener that runs `f` on the session and reports its error.
+    fn run<E: ?Sized>(
+        cx: &Context<Self>,
+        f: impl Fn(&mut Session, &E) -> Result<(), String> + 'static,
+    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        cx.listener(move |m, e, w, cx| {
+            let r = f(&mut m.s, e);
+            m.report(r, w, cx)
+        })
+    }
+
+    /// "Start all" and "Stop all" buttons for a list of cyclic jobs (`set(s, 0, on)` switches all of them).
+    fn start_stop_all(
+        ids: [&'static str; 2],
+        set: fn(&mut Session, u64, bool) -> Result<(), String>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let button = |id, icon, tooltip, on| {
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .icon(icon)
+                .tooltip(tooltip)
+                .on_click(Self::run(cx, move |s, _| set(s, 0, on)))
+        };
+        h_flex()
+            .child(button(ids[0], IconName::Play, "Start all", true))
+            .child(button(ids[1], IconName::Pause, "Stop all", false))
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dirty |= self.s.poll();
+        for msg in std::mem::take(&mut self.s.messages) {
+            window.push_notification(Notification::error(msg), cx);
+        }
+        let since = self.last_notify.elapsed();
+        // the slave's dictionary changes without frames (0x2000 counts up): refresh it now and then
+        if (self.dirty && since >= Duration::from_millis(33))
+            || (self.s.slave().is_some() && since >= Duration::from_millis(200))
+        {
+            self.dirty = false;
+            self.last_notify = Instant::now();
+            cx.notify();
+        }
+    }
+
+    fn fix_page(&mut self) {
+        if !self.pages().contains(&self.page) {
+            self.page = Page::Pdo;
+        }
+    }
+
+    fn pages(&self) -> [Page; 3] {
+        if self.s.is_slave() {
+            [Page::Pdo, Page::Network, Page::Dictionary]
+        } else {
+            [Page::Sdo, Page::Pdo, Page::Network]
+        }
+    }
+
+    // ------------------------------------------------------------ actions
+
+    fn toggle_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.s.is_connected() {
+            self.s.disconnect();
+            return cx.notify();
+        }
+        let r = self.s.connect();
+        if r.is_ok() {
+            self.save_autosave();
+        }
+        self.report(r, window, cx);
+    }
+
+    fn save_autosave(&self) {
+        if let Some(path) = autosave_path() {
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(path, self.s.to_json()); // best effort: must not block closing
+        }
+    }
+
+    fn new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.s.new_workspace();
+        self.workspace_path = None;
+        self.after_load(window, cx);
+    }
+
+    fn after_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_fields(true, window, cx);
+        self.fix_page();
+        cx.notify();
+    }
+
+    fn open_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = Self::in_window(&this, cx, |m, window, cx| {
+                let r = std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|json| m.s.load_json(&json));
+                if r.is_ok() {
+                    m.workspace_path = Some(path);
+                }
+                m.after_load(window, cx);
+                m.report(r, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn save_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self
+            .workspace_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(dirs::document_dir)
+            .unwrap_or_default();
+        let name = self
+            .workspace_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace.canworkspace")
+            .to_string();
+        let path = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = path.await else { return };
+            if path.extension().is_none_or(|e| e != EXT) {
+                path.as_mut_os_string().push(format!(".{EXT}"));
+            }
+            let _ = Self::in_window(&this, cx, |m, window, cx| {
+                let r = std::fs::write(&path, m.s.to_json()).map_err(|e| e.to_string());
+                if r.is_ok() {
+                    window.push_notification(Notification::new().message(format!("Saved {}", path.display())), cx);
+                    m.workspace_path = Some(path);
+                }
+                m.report(r, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_plot(&mut self, target: PlotTarget, cx: &mut Context<Self>) {
+        // Forget closed windows; bring an open one for this target to the front
+        self.plots
+            .retain(|(t, handle)| *t != target || handle.update(cx, |_, window, _| window.activate_window()).is_ok());
+        if self.plots.iter().any(|(t, _)| *t == target) {
+            return;
+        }
+        let main = cx.entity();
+        let title = match target {
+            PlotTarget::Sdo(id) => match self.s.sdo_jobs.iter().find(|j| j.id == id) {
+                Some(j) => format!("SDO {:04X}:{:02X} {}", j.index, j.sub, j.dtype.name()),
+                None => return,
+            },
+            PlotTarget::Pdo(cob) => format!("PDO 0x{cob:03X} {}", describe_cob_id(cob)),
+        };
+        let pdo_len = match target {
+            PlotTarget::Pdo(cob) => self.s.pdos.get(&cob).map_or(0, |p| p.data.len()),
+            PlotTarget::Sdo(_) => 0,
+        };
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(760.), px(460.)),
+                cx,
+            ))),
+            ..Default::default()
+        };
+        let task = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| PlotView::new(main, target, pdo_len, window, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((handle, _)) = task.await {
+                let _ = this.update(cx, |m, _| m.plots.push((target, handle)));
+            }
+        })
+        .detach();
+    }
+}
+
+// ---------------------------------------------------------------- rendering
+
+impl Main {
+    fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let (theme, view, s) = (cx.theme(), cx.entity(), &self.s);
+        let on = s.is_connected();
+        let ifaces = interfaces()
+            .into_iter()
+            .map(|i| (SharedString::from(i), i.to_string()))
+            .collect();
+        let rates = BITRATES
+            .iter()
+            .map(|&b| (format!("{} kbit/s", b / 1000).into(), b))
+            .collect();
+        let modes = vec![("Master".into(), Mode::Master), ("Slave".into(), Mode::Slave)];
+        h_flex()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .child(picker(
+                Button::new("iface").label(s.conn.iface.clone()).outline().disabled(on),
+                ifaces,
+                Some(s.conn.iface.clone()),
+                &view,
+                |m, iface, window, cx| {
+                    m.s.conn.channel = default_channel(&iface).into();
+                    m.s.conn.iface = iface;
+                    m.sync_fields(true, window, cx);
+                },
+            ))
+            .child(
+                self.input(F::Channel)
+                    .small()
+                    .w(px(170.))
+                    .prefix(caption("Channel", cx))
+                    .disabled(on),
+            )
+            .child(picker(
+                Button::new("bitrate")
+                    .label(format!("{} kbit/s", s.conn.bitrate / 1000))
+                    .outline()
+                    .disabled(on || !has_bitrate(&s.conn.iface)),
+                rates,
+                Some(s.conn.bitrate),
+                &view,
+                |m, b, _, _| m.s.conn.bitrate = b,
+            ))
+            .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
+            .child(picker(
+                Button::new("mode")
+                    .label(if s.is_slave() { "Slave" } else { "Master" })
+                    .outline()
+                    .disabled(on),
+                modes,
+                Some(s.conn.mode),
+                &view,
+                |m, mode, window, cx| {
+                    m.s.conn.mode = mode;
+                    m.s.update_pdo_cob();
+                    m.fix_page();
+                    m.sync_fields(true, window, cx);
+                },
+            ))
+            .when(s.is_slave(), |d| {
+                d.child(
+                    self.input(F::SlaveNode)
+                        .small()
+                        .w(px(96.))
+                        .prefix(caption("Node", cx))
+                        .disabled(on),
+                )
+            })
+            .when(!s.is_slave(), |d| {
+                d.child(
+                    Switch::new("emulator")
+                        .label("Emulator")
+                        .checked(s.conn.emulator)
+                        .tooltip("Run an emulated node on the same bus")
+                        .on_change(cx.listener(|m, on: &bool, _, cx| {
+                            if !m.s.is_connected() {
+                                m.s.conn.emulator = *on;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    self.input(F::EmuNode)
+                        .small()
+                        .w(px(96.))
+                        .prefix(caption("Node", cx))
+                        .disabled(on || !s.conn.emulator),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                Button::new("workspace")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Menu)
+                    .tooltip("Menu")
+                    .dropdown_menu(|menu, _, _| {
+                        menu.menu("New Workspace", Box::new(NewWorkspace))
+                            .menu("Open Workspace…", Box::new(OpenWorkspace))
+                            .menu("Save Workspace As…", Box::new(SaveWorkspace))
+                            .separator()
+                            .menu("Preferences…", Box::new(OpenPreferences))
+                    }),
+            )
+            .child(
+                Button::new("connect")
+                    .small()
+                    .label(if on { "Disconnect" } else { "Connect" })
+                    .when(!on, |b| b.primary())
+                    .when(on, |b| b.outline())
+                    .on_click(cx.listener(|m, _, window, cx| m.toggle_connection(window, cx))),
+            )
+    }
+
+    fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let (theme, s) = (cx.theme(), &self.s);
+        let mut parts = vec![if s.is_connected() {
+            "Connected".to_string()
+        } else {
+            "Disconnected".to_string()
+        }];
+        if s.is_connected() {
+            parts.push(format!("{}:{}", s.conn.iface, s.conn.channel));
+            parts.push(match s.slave() {
+                Some(n) => format!("Slave, node {}", n.node_id),
+                None => "Master".into(),
+            });
+            if let Some(e) = s.emulator() {
+                parts.push(format!("Emulator, node {}", e.node_id));
+            }
+        }
+        h_flex()
+            .h(px(28.))
+            .px_3()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.status_bar)
+            .child(div().size(px(8.)).rounded_full().bg(if s.is_connected() {
+                theme.success
+            } else {
+                theme.muted_foreground
+            }))
+            .child(parts.join("  ·  "))
+            .child(div().flex_1())
+            .child(format!("Rx {}   Tx {}", s.rx_count, s.tx_count))
+    }
+}
+
+impl Render for Main {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pages = self.pages();
+        let page: AnyElement = match self.page {
+            Page::Sdo => self.sdo_page(cx).into_any_element(),
+            Page::Pdo => self.pdo_page(cx).into_any_element(),
+            Page::Network => self.network_page(cx).into_any_element(),
+            Page::Dictionary => self.dictionary_page(cx).into_any_element(),
+        };
+        let trace = self.trace(cx).into_any_element();
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .text_sm()
+            .key_context("Main")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|m, _: &NewWorkspace, w, cx| m.new_workspace(w, cx)))
+            .on_action(cx.listener(|m, _: &OpenWorkspace, w, cx| m.open_workspace(w, cx)))
+            .on_action(cx.listener(|m, _: &SaveWorkspace, w, cx| m.save_workspace(w, cx)))
+            .child(self.toolbar(cx))
+            .child(
+                TabBar::new("pages")
+                    .underline()
+                    .px_3()
+                    .selected_index(pages.iter().position(|p| *p == self.page).unwrap_or(0))
+                    .children(pages.iter().map(|p| {
+                        Tab::new().label(match p {
+                            Page::Sdo => "SDO",
+                            Page::Pdo => "PDO",
+                            Page::Network => "Network",
+                            Page::Dictionary => "Dictionary",
+                        })
+                    }))
+                    .on_click(cx.listener(move |m, i: &usize, _, cx| {
+                        m.page = pages[*i];
+                        cx.notify()
+                    })),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_resizable("split").child(resizable_panel().child(page)).child(
+                        resizable_panel()
+                            .size(px(280.))
+                            .child(div().size_full().p_3().pt_0().child(trace)),
+                    ),
+                ),
+            )
+            .child(self.status_bar(cx))
+    }
+}

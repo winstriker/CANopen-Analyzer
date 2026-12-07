@@ -67,8 +67,8 @@ cargo test
 ```
 
 Unit tests cover the codecs and drivers; `tests/transceiver.rs` runs SDO, NMT and PDO against the
-emulator and every window function through the app's session; `src/ui.rs` has a UI test that clicks
-and types in a headless window. `cargo run --features screenshot` with `CANOPEN_SCREENSHOT=/tmp/shot`
+emulator and every window function through the app's session; `src/ui/tests.rs` has UI tests that
+click and type in a headless window. `cargo run --features screenshot` with `CANOPEN_SCREENSHOT=/tmp/shot`
 saves a picture of every page.
 
 ## Builds
