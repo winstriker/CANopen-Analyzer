@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use canopen_transceiver::bus::{CanBus, Frame};
 use canopen_transceiver::emulator::EmulatedNode;
 use canopen_transceiver::protocol::{DataType, nmt_frame};
-use canopen_transceiver::sdo::{SdoClient, SdoError};
+use canopen_transceiver::sdo::{SdoClient, SdoError, abort_frame};
 use canopen_transceiver::session::{Mode, Op, Session};
 
 const NODE: u8 = 5;
@@ -121,7 +121,7 @@ fn nmt_pdo_roundtrip() {
 }
 
 #[test]
-fn cancel_ends_transfer_quietly() {
+fn cancel_aborts_the_open_transfer_once() {
     let channel = unique("cancel");
     let watch = CanBus::open("virtual", &channel, 0).unwrap();
     let seen = watch.subscribe();
@@ -137,10 +137,15 @@ fn cancel_ends_transfer_quietly() {
     let result = worker.join().unwrap();
     assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
     assert!(matches!(result, Err(SdoError::Other(m)) if m.contains("cancelled")));
+    let abort = abort_frame(0x1008, 0, 0x0800_0000);
+    assert!(
+        seen.recv_timeout(Duration::from_millis(200))
+            .is_ok_and(|f| f.cob_id == 0x600 + NODE as u16 && f.data == abort)
+    );
     assert!(client.download(NODE, 0x2001, 0, &[1, 2]).is_err()); // later transfers fail too
-    assert!(seen.recv_timeout(Duration::from_millis(200)).is_err()); // no abort, no new request
+    assert!(seen.recv_timeout(Duration::from_millis(200)).is_err()); // without sending anything
 
-    // Disconnecting the session cancels its transfer in flight: no timeout abort follows
+    // Disconnecting the session cancels its transfer in flight: one abort, no timeout abort later
     let mut s = Session::new();
     s.conn.channel = unique("cancel-session");
     s.conn.emulator = false;
@@ -157,6 +162,11 @@ fn cancel_ends_transfer_quietly() {
     let start = Instant::now();
     s.disconnect();
     assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
+    let abort = abort_frame(0x1008, 0, 0x0800_0000);
+    assert!(
+        seen.recv_timeout(Duration::from_millis(200))
+            .is_ok_and(|f| f.cob_id == 0x609 && f.data == abort)
+    );
     assert!(seen.recv_timeout(Duration::from_millis(700)).is_err());
 }
 

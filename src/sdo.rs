@@ -1,5 +1,6 @@
 //! Blocking SDO client (expedited + segmented transfers, CiA 301). Call from a worker thread.
 
+use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -62,10 +63,15 @@ pub struct SdoClient {
 /// How often a waiting transfer checks for `cancel`.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
 
+/// Abort code sent when a transfer the server has open is cancelled ("General error").
+const ABORT_CANCELLED: u32 = 0x0800_0000;
+
 /// One ongoing transfer: its own subscription, so stale responses are never seen.
 struct Transfer<'a> {
     bus: &'a CanBus,
     cancelled: &'a AtomicBool,
+    /// A request was sent, so the server may hold the transfer open.
+    open: Cell<bool>,
     rx: Receiver<Frame>,
     node: u8,
     index: u16,
@@ -80,15 +86,16 @@ fn cancelled_error() -> SdoError {
 impl Transfer<'_> {
     fn request(&self, payload: [u8; 8]) -> Result<[u8; 8], SdoError> {
         if self.cancelled.load(Ordering::Relaxed) {
-            return Err(cancelled_error());
+            return Err(self.abort_cancelled());
         }
         self.bus
             .send(SDO_RX + self.node as u16, &payload, false)
             .map_err(SdoError::Other)?;
+        self.open.set(true);
         let deadline = Instant::now() + self.timeout;
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
-                return Err(cancelled_error()); // no abort frame: the bus is being closed
+                return Err(self.abort_cancelled());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let f = match self.rx.recv_timeout(left.min(CANCEL_POLL)) {
@@ -120,10 +127,19 @@ impl Transfer<'_> {
         )))
     }
 
-    fn fail(&self, code: u32) -> SdoError {
-        if self.cancelled.load(Ordering::Relaxed) {
-            return cancelled_error();
+    /// Cancelled: aborts the transfer if the server may hold it open, so it doesn't wait for its own timeout.
+    fn abort_cancelled(&self) -> SdoError {
+        if self.open.get() {
+            let _ = self.bus.send(
+                SDO_RX + self.node as u16,
+                &abort_frame(self.index, self.sub, ABORT_CANCELLED),
+                false,
+            );
         }
+        cancelled_error()
+    }
+
+    fn fail(&self, code: u32) -> SdoError {
         let _ = self.bus.send(
             SDO_RX + self.node as u16,
             &abort_frame(self.index, self.sub, code),
@@ -174,8 +190,8 @@ impl SdoClient {
         self.timeout_ms.store(timeout.as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// Ends the running transfer within about 10 ms and fails every later one, without sending
-    /// anything more. For closing the connection.
+    /// Ends the running transfer within about 10 ms (with one abort frame if the server has it open)
+    /// and fails every later one without sending anything. For closing the connection.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -193,6 +209,7 @@ impl SdoClient {
         Ok(Transfer {
             bus: &self.bus,
             cancelled: &self.cancelled,
+            open: Cell::new(false),
             rx: self.bus.subscribe(),
             node,
             index,
