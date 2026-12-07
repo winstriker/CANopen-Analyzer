@@ -9,9 +9,7 @@ use super::{F, Main, clock};
 
 impl Main {
     pub(super) fn trace(&mut self, cx: &Context<Self>) -> impl IntoElement {
-        self.trace_rows = (0..self.s.trace.len())
-            .filter(|&i| self.s.trace_matches(&self.s.trace[i]))
-            .collect();
+        self.trace_rows = self.s.trace_rows();
         if self.autoscroll && !self.trace_rows.is_empty() {
             self.trace_scroll
                 .scroll_to_item(self.trace_rows.len() - 1, ScrollStrategy::Top);

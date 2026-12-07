@@ -360,6 +360,36 @@ fn cob_matches(tokens: &[(String, Option<u16>)], cob_id: u16) -> bool {
     (tokens.iter()).any(|(t, cob)| *cob == Some(cob_id) || name.contains(t.as_str()))
 }
 
+/// Plot points of bytes `start..start + len` of received PDO frames, and a line describing the last frame.
+/// Frames too short for the range are skipped; Err if the range can't be decoded as `kind`.
+pub fn pdo_points(
+    history: &VecDeque<(f64, Vec<u8>)>,
+    start: usize,
+    len: usize,
+    kind: FieldKind,
+    big_endian: bool,
+) -> Result<(Vec<(f64, f64)>, String), String> {
+    let decode = |d: &[u8]| decode_field(d, start, len, kind, big_endian);
+    let points = (history.iter())
+        .map(|(ts, d)| decode(d).map(|v| v.map(|v| (*ts, v))))
+        .collect::<Result<Vec<_>, _>>()?;
+    let info = match history.back() {
+        Some((_, last)) => {
+            let end = (start + len).min(last.len());
+            let value = decode(last).ok().flatten().map_or("frame too short".into(), fmt_g);
+            format!(
+                "[{}]   bytes {}..{} = [{}]   {value}",
+                hex(last),
+                start,
+                start + len - 1,
+                hex(&last[start.min(end)..end])
+            )
+        }
+        None => String::new(),
+    };
+    Ok((points.into_iter().flatten().collect(), info))
+}
+
 /// Decoded value of an OD entry, raw hex if it doesn't decode.
 pub fn od_text(dtype: DataType, raw: &[u8]) -> String {
     decode_value(dtype, raw).unwrap_or_else(|_| hex(raw))
@@ -649,6 +679,13 @@ impl Session {
     pub fn clear_samples(&mut self, id: u64) {
         if let Some(j) = self.sdo_jobs.iter_mut().find(|j| j.id == id) {
             j.samples.clear();
+        }
+    }
+
+    /// Clears the plot history of a received PDO (keeps its last data and count).
+    pub fn clear_pdo_history(&mut self, cob: u16) {
+        if let Some(p) = self.pdos.get_mut(&cob) {
+            p.history.clear();
         }
     }
 
@@ -1067,5 +1104,43 @@ mod tests {
         let j = &s.sdo_jobs[0];
         assert!(!j.active && !j.busy);
         assert_eq!(s.messages, [format!("SDO 1008:00 stopped: {SDO_WORKER_STOPPED}")]);
+    }
+
+    #[test]
+    fn pdo_plot_points_and_clear() {
+        let history: VecDeque<_> = [
+            (1.0, vec![0x34, 0x12, 0xFF]),
+            (2.0, vec![0x01]),
+            (3.0, vec![0xFF, 0xFF, 0]),
+        ]
+        .into();
+        let (points, info) = pdo_points(&history, 0, 2, FieldKind::Unsigned, false).unwrap();
+        assert_eq!(points, [(1.0, 4660.0), (3.0, 65535.0)]); // the 1-byte frame is skipped
+        assert_eq!(info, "[FF FF 00]   bytes 0..1 = [FF FF]   65535");
+        let (points, _) = pdo_points(&history, 0, 2, FieldKind::Signed, true).unwrap();
+        assert_eq!(points, [(1.0, 13330.0), (3.0, -1.0)]);
+        let short: VecDeque<_> = [(1.0, vec![0x01])].into();
+        assert_eq!(
+            pdo_points(&short, 1, 2, FieldKind::Unsigned, false).unwrap().1,
+            "[01]   bytes 1..2 = []   frame too short"
+        );
+        assert!(pdo_points(&history, 0, 2, FieldKind::Float, false).is_err());
+        assert_eq!(
+            pdo_points(&VecDeque::new(), 0, 2, FieldKind::Float, false),
+            Ok((vec![], String::new()))
+        );
+
+        let mut s = Session::new();
+        let pdo = RxPdo {
+            data: vec![1],
+            count: 1,
+            period_ms: None,
+            last: 1.0,
+            history,
+        };
+        s.pdos.insert(0x181, pdo);
+        s.clear_pdo_history(0x181);
+        s.clear_pdo_history(0x182); // unknown: ignored
+        assert!(s.pdos[&0x181].history.is_empty() && s.pdos[&0x181].count == 1);
     }
 }

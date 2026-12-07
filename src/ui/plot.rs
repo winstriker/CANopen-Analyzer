@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use canopen_transceiver::protocol::*;
+use canopen_transceiver::session::pdo_points;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
@@ -160,26 +161,13 @@ impl Render for PlotView {
                     Some(Frozen::Pdo(h)) => Some(h),
                     _ => s.pdos.get(&cob).map(|p| &p.history),
                 };
-                let decode = |d: &[u8]| decode_field(d, self.start, self.len, self.kind, self.big_endian);
-                match history
-                    .into_iter()
-                    .flatten()
-                    .map(|(ts, d)| decode(d).map(|v| v.map(|v| (*ts, v))))
-                    .collect::<Result<Vec<_>, _>>()
-                {
-                    Ok(points) => {
-                        if let Some((_, last)) = history.and_then(|h| h.back()) {
-                            let end = (self.start + self.len).min(last.len());
-                            let value = decode(last).ok().flatten().map_or("frame too short".into(), fmt_g);
-                            info = format!(
-                                "[{}]   bytes {}..{} = [{}]   {value}",
-                                hex(last),
-                                self.start,
-                                self.start + self.len - 1,
-                                hex(&last[self.start.min(end)..end])
-                            );
-                        }
-                        points.into_iter().flatten().collect()
+                let decoded = history.map_or(Ok(Default::default()), |h| {
+                    pdo_points(h, self.start, self.len, self.kind, self.big_endian)
+                });
+                match decoded {
+                    Ok((points, text)) => {
+                        info = text;
+                        points
                     }
                     Err(e) => {
                         error = Some(e);
@@ -323,11 +311,7 @@ impl Render for PlotView {
                                 p.main.update(cx, |m, cx| {
                                     match target {
                                         PlotTarget::Sdo(id) => m.s.clear_samples(id),
-                                        PlotTarget::Pdo(cob) => {
-                                            if let Some(p) = m.s.pdos.get_mut(&cob) {
-                                                p.history.clear()
-                                            }
-                                        }
+                                        PlotTarget::Pdo(cob) => m.s.clear_pdo_history(cob),
                                     }
                                     cx.notify()
                                 })
