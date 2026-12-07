@@ -149,7 +149,7 @@ async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
             (1, id, 0x1017, 30, true)
         );
         assert!(!m.s.is_editing_job());
-        assert_eq!((m.s.sdo.index.as_str(), m.s.sdo.period_ms), ("0x1008", 20));
+        assert_eq!((m.s.sdo.index.as_str(), m.s.sdo.period_ms), ("0x1008", 1000));
         assert_eq!(m.field(F::SdoIndex).read(cx).value(), "0x1008");
     });
 
@@ -228,6 +228,71 @@ async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
         let s = &main.read(cx).s;
         assert!(!s.is_connected() && s.sdo_jobs.iter().all(|j| !j.active));
     });
+}
+
+#[gpui_kit::test]
+async fn cyclic_job_form_is_cleared_when_reopened(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    let bounds = Bounds::new(Default::default(), size(px(1280.), px(900.)));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let (handle, main) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Main::new(window, cx))))
+        .await
+        .expect("open window");
+
+    let channel = format!("ui-test-clear-{}", std::process::id());
+    type_into(handle, cx, F::Channel, &channel);
+    click(handle, cx, "connect");
+    cx.update(|cx| {
+        let s = &main.read(cx).s;
+        assert!(s.is_connected() && s.emulator().is_some());
+    });
+
+    // SDO: add a job, then reopen "+" — the form must be cleared.
+    click(handle, cx, "sdo-new");
+    type_into(handle, cx, F::JobSdoIndex, "0x1017");
+    type_into(handle, cx, F::SdoPeriod, "20");
+    click(handle, cx, "sdo-job-add");
+    assert!(!dialog_open(handle, cx));
+    assert!(wait(cx, &main, |m| !m.s.sdo_jobs.is_empty()));
+
+    click(handle, cx, "sdo-new");
+    assert!(dialog_open(handle, cx));
+    cx.update(|cx| {
+        let m = main.read(cx);
+        assert_eq!(m.job_op, Op::Read);
+        assert_eq!(m.field(F::JobSdoIndex).read(cx).value(), "0x1008");
+        assert_eq!(m.field(F::SdoPeriod).read(cx).value(), "1000");
+        assert_eq!(m.field(F::JobSdoValue).read(cx).value(), "");
+    });
+    click(handle, cx, "job-cancel");
+
+    // PDO: add a job, then reopen "+" — form (data, pattern, sequence) cleared.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("pages").click(1usize, cx);
+    })
+    .unwrap();
+
+    click(handle, cx, "pdo-new");
+    type_into(handle, cx, F::JobPdoData, "AA BB");
+    click(handle, cx, "pdo-job-add");
+    assert!(!dialog_open(handle, cx));
+    assert!(wait(cx, &main, |m| !m.s.pdo_jobs.is_empty()));
+
+    click(handle, cx, "pdo-new");
+    assert!(dialog_open(handle, cx));
+    cx.update(|cx| {
+        let m = main.read(cx);
+        assert_eq!(m.field(F::JobPdoData).read(cx).value(), "00 00 00 00 00 00 00 00");
+        assert_eq!(m.s.pdo.pattern.wave, Wave::Fixed);
+        assert!(m.s.pdo.pattern.sequence.is_empty());
+    });
+    click(handle, cx, "job-cancel");
 }
 
 #[test]

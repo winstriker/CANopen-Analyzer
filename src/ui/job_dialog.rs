@@ -86,7 +86,13 @@ impl Main {
             (JobKind::Pdo, Some(id)) => self.s.replace_pdo_job(id),
         };
         let ok = r.is_ok();
+        if ok && edit.is_none() {
+            // A newly committed job is saved: start the next "+" from a cleared form.
+            self.s.clear_job_form();
+            self.job_op = Op::Read;
+        }
         self.report(r, window, cx);
+        self.sync_fields(true, window, cx);
         ok
     }
 

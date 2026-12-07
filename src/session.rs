@@ -898,6 +898,15 @@ impl Session {
         }
     }
 
+    /// Clears the cyclic-job form (SDO, PDO, pattern/sequence) so opening "+"
+    /// for a new job starts from empty inputs instead of the last creation.
+    pub fn clear_job_form(&mut self) {
+        self.sdo = SdoForm::default();
+        self.pdo = PdoForm::default();
+        self.step = StepForm::default();
+        self.pdo_preset = None;
+    }
+
     /// Replaces cyclic SDO `id` with the form; it keeps its place, id and on/off state, and starts counting
     /// and plotting again.
     pub fn replace_sdo_job(&mut self, id: u64, op: Op) -> Result<(), String> {
