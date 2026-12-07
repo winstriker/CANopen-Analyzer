@@ -2,6 +2,7 @@
 use std::time::{Duration, Instant};
 
 use canopen_transceiver::session::{Op, Wave};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
@@ -48,6 +49,14 @@ fn click(handle: AnyWindowHandle, cx: &mut TestAppContext, id: impl Into<Element
     .unwrap();
 }
 
+fn dialog_open(handle: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.has_active_dialog(cx)
+    })
+    .unwrap()
+}
+
 #[gpui_kit::test]
 async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
@@ -90,19 +99,23 @@ async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
         assert!(log[1].result.starts_with("OK") && log[0].result.starts_with("from the UI"));
     });
 
-    // An invalid index is rejected: nothing is sent or scheduled
+    // An invalid index is rejected: nothing is sent or scheduled, the job dialog stays open
     type_into(handle, cx, F::SdoIndex, "zz");
     click(handle, cx, "read");
-    click(handle, cx, "cyc-read");
+    click(handle, cx, "sdo-new");
+    click(handle, cx, "sdo-job-add");
+    assert!(dialog_open(handle, cx));
     cx.update(|cx| {
         let s = &main.read(cx).s;
         assert!(s.sdo_log.len() == 3 && !s.sdo_busy && s.sdo_jobs.is_empty());
     });
 
-    // A cyclic read from the form
-    type_into(handle, cx, F::SdoIndex, "0x1017");
+    // A cyclic read set up in the dialog, which edits the page's form
+    type_into(handle, cx, F::JobSdoIndex, "0x1017");
     type_into(handle, cx, F::SdoPeriod, "20");
-    click(handle, cx, "cyc-read");
+    cx.update(|cx| assert_eq!(main.read(cx).field(F::SdoIndex).read(cx).value(), "0x1017"));
+    click(handle, cx, "sdo-job-add");
+    assert!(!dialog_open(handle, cx));
     assert!(wait(cx, &main, |m| m.s.sdo_jobs.first().is_some_and(|j| j.count >= 3)));
     cx.update(|cx| {
         let j = &main.read(cx).s.sdo_jobs[0];
@@ -133,15 +146,34 @@ async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
         .iter()
         .any(|f| !f.rx && f.cob_id == 0x201 && f.data == [1, 2, 3])));
 
-    // A cyclic sequence typed into the pattern fields, then its plot
+    // A cyclic sequence built step by step in the dialog (Add step button, then Enter), then its plot
+    click(handle, cx, "pdo-new");
     main.update(cx, |m, cx| {
         m.s.pdo.pattern.wave = Wave::Sequence;
+        m.s.step.byte = 2;
         cx.notify()
     });
     type_into(handle, cx, F::PdoPeriod, "10");
     type_into(handle, cx, F::PatPeriod, "40");
-    type_into(handle, cx, F::PatSteps, "0: 0=AA; 20: 2=0B");
-    click(handle, cx, "pdo-add");
+    type_into(handle, cx, F::StepAt, "20");
+    type_into(handle, cx, F::StepData, "0B");
+    click(handle, cx, "step-add");
+    main.update(cx, |m, cx| {
+        m.s.step.byte = 0;
+        cx.notify()
+    });
+    type_into(handle, cx, F::StepAt, "0");
+    type_into(handle, cx, F::StepData, "AA");
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    click(handle, cx, ("step-del", 0usize)); // the 0 ms step sorts first: remove it, add it again
+    cx.update(|cx| assert_eq!(main.read(cx).s.pdo.pattern.sequence.len(), 1));
+    click(handle, cx, "step-add");
+    assert!(dialog_open(handle, cx));
+    type_into(handle, cx, F::PdoPeriod, "10");
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap(); // Enter outside the step fields adds the job
+    assert!(!dialog_open(handle, cx));
     assert!(wait(cx, &main, |m| m
         .s
         .pdo_jobs

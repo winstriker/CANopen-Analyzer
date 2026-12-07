@@ -7,10 +7,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::widgets::*;
-use super::{F, Main, PlotTarget, clock};
+use super::{F, JobKind, Main, PlotTarget, clock};
 
 impl Main {
-    pub(super) fn sdo_page(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// Node, index, sub-index, type and common-object pickers of the SDO form, for the page or the job dialog.
+    pub(super) fn sdo_object_fields(&self, dialog: bool, cx: &Context<Self>) -> Div {
         let (view, s) = (cx.entity(), &self.s);
         let types = DataType::ALL.iter().map(|t| (t.name().into(), *t)).collect();
         let common = COMMON_OBJECTS
@@ -18,44 +19,58 @@ impl Main {
             .enumerate()
             .map(|(i, (name, index, sub, _))| (format!("{index:04X}:{sub:02X}  {name}").into(), i))
             .collect();
+        let [node, index, sub] = if dialog {
+            [F::JobSdoNode, F::JobSdoIndex, F::JobSdoSub]
+        } else {
+            [F::SdoNode, F::SdoIndex, F::SdoSub]
+        };
+        h_flex()
+            .gap_3()
+            .items_end()
+            .child(labeled("Node", self.input(node).small().w(px(64.)), cx))
+            .child(labeled("Index", self.input(index).small().w(px(90.)), cx))
+            .child(labeled("Sub", self.input(sub).small().w(px(64.)), cx))
+            .child(labeled(
+                "Type",
+                picker(
+                    Button::new(if dialog { "job-dtype" } else { "dtype" })
+                        .label(s.sdo.dtype.name())
+                        .outline(),
+                    types,
+                    Some(s.sdo.dtype),
+                    &view,
+                    |m, t, _, _| m.s.sdo.dtype = t,
+                ),
+                cx,
+            ))
+            .child(labeled(
+                "Object",
+                picker(
+                    Button::new(if dialog { "job-common" } else { "common" })
+                        .label("Common")
+                        .ghost(),
+                    common,
+                    None,
+                    &view,
+                    |m, i, window, cx| {
+                        m.s.pick_common(i);
+                        m.sync_fields(true, window, cx);
+                    },
+                ),
+                cx,
+            ))
+    }
+
+    pub(super) fn sdo_page(&self, cx: &Context<Self>) -> impl IntoElement {
+        let s = &self.s;
         let busy = s.sdo_busy;
         let form = v_flex()
             .gap_3()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_end()
-                    .child(labeled("Node", self.input(F::SdoNode).small().w(px(64.)), cx))
-                    .child(labeled("Index", self.input(F::SdoIndex).small().w(px(90.)), cx))
-                    .child(labeled("Sub", self.input(F::SdoSub).small().w(px(64.)), cx))
-                    .child(labeled(
-                        "Type",
-                        picker(
-                            Button::new("dtype").label(s.sdo.dtype.name()).outline(),
-                            types,
-                            Some(s.sdo.dtype),
-                            &view,
-                            |m, t, _, _| m.s.sdo.dtype = t,
-                        ),
-                        cx,
-                    ))
-                    .child(labeled(
-                        "Object",
-                        picker(
-                            Button::new("common").label("Common").ghost(),
-                            common,
-                            None,
-                            &view,
-                            |m, i, window, cx| {
-                                m.s.pick_common(i);
-                                m.sync_fields(true, window, cx);
-                            },
-                        ),
-                        cx,
-                    ))
-                    .child(div().flex_1())
-                    .child(labeled("Timeout ms", self.input(F::SdoTimeout).small().w(px(80.)), cx)),
-            )
+            .child(self.sdo_object_fields(false, cx).child(div().flex_1()).child(labeled(
+                "Timeout ms",
+                self.input(F::SdoTimeout).small().w(px(80.)),
+                cx,
+            )))
             .child(
                 h_flex()
                     .gap_2()
@@ -77,24 +92,6 @@ impl Main {
                             .label("Write")
                             .disabled(busy)
                             .on_click(Self::run(cx, |s, _| s.sdo_transfer(Op::Write))),
-                    )
-                    .child(div().w(px(12.)))
-                    .child(labeled("Every ms", self.input(F::SdoPeriod).small().w(px(80.)), cx))
-                    .child(
-                        Button::new("cyc-read")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .label("Cyclic read")
-                            .on_click(Self::run(cx, |s, _| s.add_sdo_job(Op::Read))),
-                    )
-                    .child(
-                        Button::new("cyc-write")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .label("Cyclic write")
-                            .on_click(Self::run(cx, |s, _| s.add_sdo_job(Op::Write))),
                     ),
             );
 
@@ -206,15 +203,7 @@ impl Main {
             .gap_3()
             .p_3()
             .child(form)
-            .child(
-                card(
-                    "Cyclic",
-                    Self::start_stop_all(["sdo-all-on", "sdo-all-off"], Session::set_sdo_job, cx),
-                    jobs,
-                    cx,
-                )
-                .flex_1(),
-            )
+            .child(card("Cyclic", Self::cyclic_actions(JobKind::Sdo, cx), jobs, cx).flex_1())
             .child(
                 card(
                     "Log",

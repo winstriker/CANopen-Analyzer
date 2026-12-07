@@ -187,9 +187,25 @@ pub struct PdoPattern {
     pub max: String,
     /// Wave period, or the length of one sequence cycle.
     pub period_ms: u64,
-    /// Sequence: steps "<ms>: <byte>=<hex> ..." separated by ";". Each cycle starts from the job's data and
-    /// applies every step whose time has come, in time order. "0: 0=01; 500: 0=02 4=FFFF".
-    pub steps: String,
+    /// Sequence: each cycle starts from the job's data and applies every step whose time has come, in time
+    /// order (steps at the same time in list order).
+    pub sequence: Vec<SeqStep>,
+}
+
+/// A sequence step: at `at_ms` into the cycle, write `data` from byte `byte`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeqStep {
+    pub at_ms: u64,
+    pub byte: usize,
+    pub data: Vec<u8>,
+}
+
+/// The step being typed in the cyclic PDO dialog, before it's added to the sequence.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepForm {
+    pub at_ms: u64,
+    pub byte: usize,
+    pub data: String,
 }
 
 impl Default for PdoPattern {
@@ -203,35 +219,9 @@ impl Default for PdoPattern {
             min: "0".into(),
             max: "255".into(),
             period_ms: 1000,
-            steps: String::new(),
+            sequence: Vec::new(),
         }
     }
-}
-
-/// Sequence steps: (time in the cycle, [(first byte, bytes)]), sorted by time.
-type Steps = Vec<(u64, Vec<(usize, Vec<u8>)>)>;
-
-fn parse_steps(text: &str) -> Result<Steps, String> {
-    let mut steps = Vec::new();
-    for step in text.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
-        let bad = || format!("Step {step:?}: write it as <ms>: <byte>=<hex> ...");
-        let (at, edits) = step.split_once(':').ok_or_else(bad)?;
-        let at = parse_int(at).ok().and_then(|v| u64::try_from(v).ok()).ok_or_else(bad)?;
-        let edits = (edits.split_whitespace())
-            .map(|e| {
-                let (byte, value) = e.split_once('=').ok_or_else(bad)?;
-                let byte = parse_int(byte).ok().filter(|b| (0..8).contains(b)).ok_or_else(bad)?;
-                let value = parse_hex_bytes(value).ok().filter(|v| !v.is_empty()).ok_or_else(bad)?;
-                Ok((byte as usize, value))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        if edits.is_empty() {
-            return Err(bad());
-        }
-        steps.push((at, edits));
-    }
-    steps.sort_by_key(|(at, _)| *at); // stable: steps at the same time keep their order
-    Ok(steps)
 }
 
 impl PdoPattern {
@@ -244,22 +234,27 @@ impl PdoPattern {
         match self.wave {
             Wave::Fixed => {}
             Wave::Sequence => {
-                for (at, edits) in parse_steps(&self.steps)? {
-                    if at >= period {
+                let mut steps: Vec<_> = self.sequence.iter().collect();
+                steps.sort_by_key(|s| s.at_ms); // stable: steps at the same time keep their order
+                for SeqStep {
+                    at_ms: at,
+                    byte,
+                    data: value,
+                } in steps
+                {
+                    if *at >= period {
                         return Err(format!("Step at {at} ms is past the {period} ms cycle"));
                     }
-                    for (byte, value) in edits {
-                        let end = byte + value.len();
-                        if end > data.len() {
-                            return Err(format!(
-                                "Step at {at} ms writes byte {}, data has {} bytes",
-                                end - 1,
-                                data.len()
-                            ));
-                        }
-                        if at <= t {
-                            data[byte..end].copy_from_slice(&value);
-                        }
+                    let end = byte + value.len();
+                    if end > data.len() {
+                        return Err(format!(
+                            "Step at {at} ms writes byte {}, data has {} bytes",
+                            end - 1,
+                            data.len()
+                        ));
+                    }
+                    if *at <= t {
+                        data[*byte..end].copy_from_slice(value);
                     }
                 }
             }
@@ -571,6 +566,8 @@ pub struct Session {
     pub trace_paused: bool,
     /// Index into `PDO_PRESETS`, None = custom COB-ID.
     pub pdo_preset: Option<usize>,
+    /// Next sequence step for the PDO form's pattern.
+    pub step: StepForm,
     pub sdo_jobs: Vec<SdoJob>,
     pub pdo_jobs: Vec<PdoJob>,
     /// Newest first, at most `LOG_LIMIT`.
@@ -886,6 +883,26 @@ impl Session {
     pub fn add_pdo_job(&mut self) -> Result<(), String> {
         let (cob, data) = self.pdo_frame()?;
         self.push_pdo_job(cob, data, self.pdo.period_ms, self.pdo.pattern.clone())
+    }
+
+    /// Adds `step` to the form's sequence, after the steps at the same time or earlier.
+    pub fn add_seq_step(&mut self) -> Result<(), String> {
+        let StepForm { at_ms, byte, ref data } = self.step;
+        let data = parse_hex_bytes(data)?;
+        if data.is_empty() || byte + data.len() > 8 {
+            return Err(format!("Value must be 1 to {} bytes from byte {byte}", 8 - byte.min(7)));
+        }
+        let seq = &mut self.pdo.pattern.sequence;
+        let at = seq.iter().position(|s| s.at_ms > at_ms).unwrap_or(seq.len());
+        seq.insert(at, SeqStep { at_ms, byte, data });
+        Ok(())
+    }
+
+    /// Removes step `i` of the form's sequence.
+    pub fn remove_seq_step(&mut self, i: usize) {
+        if i < self.pdo.pattern.sequence.len() {
+            self.pdo.pattern.sequence.remove(i);
+        }
     }
 
     fn push_pdo_job(&mut self, cob: u16, data: Vec<u8>, period_ms: u64, pattern: PdoPattern) -> Result<(), String> {
@@ -1381,36 +1398,44 @@ mod tests {
         assert_eq!([v(0), v(500), v(750), v(1000)], [-100.0, 0.0, 50.0, -100.0]);
         assert!(PdoPattern { max: "x".into(), ..saw }.frame(&base, 0).is_err());
 
-        // Sequence: each cycle starts from the base data and applies the steps due so far
-        let seq = |steps: &str| PdoPattern {
-            wave: Wave::Sequence,
-            period_ms: 1000,
-            steps: steps.into(),
-            ..Default::default()
+        // Sequence steps added from the step form: sorted by time, same-time steps in the order added
+        let mut s = Session::new();
+        s.pdo.pattern.wave = Wave::Sequence;
+        let mut add = |at_ms, byte, data: &str| {
+            s.step = StepForm {
+                at_ms,
+                byte,
+                data: data.into(),
+            };
+            s.add_seq_step()
         };
-        let s = seq("500: 0=02 2=BEEF; 0: 1=01;\n 0: 1=11");
-        assert_eq!(at(&s, 0), [0xAA, 0x11, 0, 0]);
-        assert_eq!(at(&s, 700), [0x02, 0x11, 0xBE, 0xEF]);
-        assert_eq!(at(&s, 1200), [0xAA, 0x11, 0, 0]);
-        assert_eq!(at(&seq(""), 0), base);
-        for bad in [
-            "500 0=01",
-            "0: 8=01",
-            "0: 0=1",
-            "0:",
-            "0: 3=0102",
-            "1000: 0=01",
-            "-1: 0=01",
-        ] {
-            assert!(seq(bad).frame(&base, 0).is_err(), "{bad}");
+        for (at_ms, byte, data) in [(500, 0, "02"), (500, 2, "BE EF"), (0, 1, "01"), (0, 1, "11")] {
+            add(at_ms, byte, data).unwrap();
         }
+        for (byte, data) in [(0, ""), (0, "1"), (7, "0102"), (0, "00 11 22 33 44 55 66 77 88")] {
+            assert!(add(0, byte, data).is_err(), "{byte} {data}");
+        }
+        let seq = s.pdo.pattern.clone();
+        let order: Vec<_> = seq.sequence.iter().map(|st| (st.at_ms, st.data[0])).collect();
+        assert_eq!(order, [(0, 0x01), (0, 0x11), (500, 0x02), (500, 0xBE)]);
+        // Each cycle starts from the base data and applies the steps due so far
+        assert_eq!(at(&seq, 0), [0xAA, 0x11, 0, 0]);
+        assert_eq!(at(&seq, 700), [0x02, 0x11, 0xBE, 0xEF]);
+        assert_eq!(at(&seq, 1200), [0xAA, 0x11, 0, 0]);
+        let too_late = PdoPattern {
+            period_ms: 500,
+            ..seq.clone()
+        };
+        assert!(too_late.frame(&base, 0).is_err());
+        assert!(seq.frame(&[0, 0, 0], 0).is_err()); // writes byte 3
+        s.remove_seq_step(0);
+        s.remove_seq_step(9); // out of range: ignored
+        assert_eq!(s.pdo.pattern.sequence.len(), 3);
 
         // Jobs check the pattern when added
-        let mut s = Session::new();
-        s.pdo.data = "00".into();
-        s.pdo.pattern = seq("0: 1=01");
+        s.pdo.data = "00 00".into();
         assert!(s.add_pdo_job().is_err() && s.pdo_jobs.is_empty());
-        s.pdo.pattern = seq("0: 0=01");
+        s.pdo.data = "00 00 00 00".into();
         s.add_pdo_job().unwrap();
         s.clear_pdo_job_history(s.pdo_jobs[0].id);
     }

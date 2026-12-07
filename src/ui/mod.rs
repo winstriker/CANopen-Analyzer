@@ -1,6 +1,7 @@
 //! The window: a thin view over `Session`, which holds all state and logic.
 
 mod dictionary;
+mod job_dialog;
 mod network;
 mod pdo;
 mod plot;
@@ -136,19 +137,39 @@ enum F {
     PatMin,
     PatMax,
     PatPeriod,
-    PatSteps,
+    StepAt,
+    StepData,
     NmtNode,
     SyncPeriod,
     TraceFilter,
     OdValue,
+    // The cyclic job dialog's inputs for the page's form fields (one input can't render in two places)
+    JobSdoNode,
+    JobSdoIndex,
+    JobSdoSub,
+    JobSdoValue,
+    JobPdoNode,
+    JobPdoCob,
+    JobPdoData,
 }
+
+/// The fields the `Job*` inputs edit, in order.
+const JOB_FIELDS: [F; 7] = [
+    F::SdoNode,
+    F::SdoIndex,
+    F::SdoSub,
+    F::SdoValue,
+    F::PdoNode,
+    F::PdoCob,
+    F::PdoData,
+];
 
 type Get = fn(&Session) -> String;
 type Set = fn(&mut Session, &str);
 
 /// (placeholder, read from session, write to session), in `F` order.
-fn bindings() -> [(&'static str, Get, Set); 21] {
-    [
+fn bindings() -> Vec<(&'static str, Get, Set)> {
+    let mut b: Vec<(&'static str, Get, Set)> = vec![
         ("Channel", |s| s.conn.channel.clone(), |s, v| s.conn.channel = v.into()),
         (
             "1",
@@ -251,10 +272,15 @@ fn bindings() -> [(&'static str, Get, Set); 21] {
             },
         ),
         (
-            "0: 0=01; 500: 0=02 4=FFFF",
-            |s| s.pdo.pattern.steps.clone(),
-            |s, v| s.pdo.pattern.steps = v.into(),
+            "0",
+            |s| s.step.at_ms.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 0, 3_600_000) {
+                    s.step.at_ms = n
+                }
+            },
         ),
+        ("Hex bytes", |s| s.step.data.clone(), |s, v| s.step.data = v.into()),
         (
             "1",
             |s| s.nmt.node.to_string(),
@@ -279,7 +305,10 @@ fn bindings() -> [(&'static str, Get, Set); 21] {
             |s, v| s.trace_filter = v.into(),
         ),
         ("New value", |s| s.od_value.clone(), |s, v| s.od_value = v.into()),
-    ]
+    ];
+    let copies = JOB_FIELDS.map(|f| b[f as usize]);
+    b.extend(copies);
+    b
 }
 
 struct Field {
@@ -304,10 +333,19 @@ pub enum PlotTarget {
     PdoJob(u64),
 }
 
+/// Which cyclic jobs a card or the job dialog is for.
+#[derive(Clone, Copy, PartialEq)]
+enum JobKind {
+    Sdo,
+    Pdo,
+}
+
 pub struct Main {
     s: Session,
     fields: Vec<Field>,
     page: Page,
+    /// Read or write, for the next cyclic SDO.
+    job_op: Op,
     autoscroll: bool,
     trace_rows: Vec<usize>, // indexes of the trace frames that pass the filter
     trace_scroll: UniformListScrollHandle,
@@ -380,6 +418,7 @@ impl Main {
             s,
             fields,
             page: Page::Sdo,
+            job_op: Op::Read,
             autoscroll: true,
             trace_rows: Vec::new(),
             trace_scroll: UniformListScrollHandle::new(),
@@ -428,6 +467,32 @@ impl Main {
                 });
                 wait(1500).await;
                 let _ = Self::in_window(&this, cx, |_, window, _| shot(window, format!("{prefix}-{name}.png")));
+                // The job dialog of the page, the PDO one with a sequence
+                let kind = match page {
+                    Page::Sdo => JobKind::Sdo,
+                    Page::Pdo => JobKind::Pdo,
+                    _ => continue,
+                };
+                let _ = Self::in_window(&this, cx, |m, window, cx| {
+                    if kind == JobKind::Pdo {
+                        m.s.pdo.pattern.wave = Wave::Sequence;
+                        for (at_ms, byte, data) in [(0, 0, "01"), (250, 0, "02"), (500, 4, "FF FF")] {
+                            m.s.step = StepForm {
+                                at_ms,
+                                byte,
+                                data: data.into(),
+                            };
+                            let _ = m.s.add_seq_step();
+                        }
+                        m.sync_fields(true, window, cx);
+                    }
+                    m.open_job_dialog(kind, window, cx)
+                });
+                wait(1000).await;
+                let _ = Self::in_window(&this, cx, |_, window, cx| {
+                    shot(window, format!("{prefix}-{name}-dialog.png"));
+                    window.close_dialog(cx);
+                });
             }
             let _ = this.update(cx, |m, cx| {
                 let id = m.s.pdo_jobs[0].id;
@@ -509,6 +574,8 @@ impl Main {
             self.s.send_pdo()
         } else if id == self.field(F::OdValue).entity_id() {
             self.s.od_set()
+        } else if id == self.field(F::StepAt).entity_id() || id == self.field(F::StepData).entity_id() {
+            self.s.add_seq_step()
         } else {
             Ok(())
         };
@@ -533,23 +600,21 @@ impl Main {
         })
     }
 
-    /// "Start all" and "Stop all" buttons for a list of cyclic jobs (`set(s, 0, on)` switches all of them).
-    fn start_stop_all(
-        ids: [&'static str; 2],
-        set: fn(&mut Session, u64, bool) -> Result<(), String>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let button = |id, icon, tooltip, on| {
-            Button::new(id)
-                .xsmall()
-                .ghost()
-                .icon(icon)
-                .tooltip(tooltip)
-                .on_click(Self::run(cx, move |s, _| set(s, 0, on)))
+    /// "Add" (opens the job dialog), "Start all" and "Stop all" buttons for a list of cyclic jobs.
+    fn cyclic_actions(kind: JobKind, cx: &Context<Self>) -> impl IntoElement {
+        type SetJob = fn(&mut Session, u64, bool) -> Result<(), String>;
+        let (ids, set): ([&'static str; 3], SetJob) = match kind {
+            JobKind::Sdo => (["sdo-new", "sdo-all-on", "sdo-all-off"], Session::set_sdo_job),
+            JobKind::Pdo => (["pdo-new", "pdo-all-on", "pdo-all-off"], Session::set_pdo_job),
         };
+        let button = |id, icon, tooltip| Button::new(id).xsmall().ghost().icon(icon).tooltip(tooltip);
         h_flex()
-            .child(button(ids[0], IconName::Play, "Start all", true))
-            .child(button(ids[1], IconName::Pause, "Stop all", false))
+            .child(
+                button(ids[0], IconName::Plus, "Add")
+                    .on_click(cx.listener(move |m, _, window, cx| m.open_job_dialog(kind, window, cx))),
+            )
+            .child(button(ids[1], IconName::Play, "Start all").on_click(Self::run(cx, move |s, _| set(s, 0, true))))
+            .child(button(ids[2], IconName::Pause, "Stop all").on_click(Self::run(cx, move |s, _| set(s, 0, false))))
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {

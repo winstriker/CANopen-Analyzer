@@ -7,10 +7,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::widgets::*;
-use super::{F, Main, PlotTarget, clock};
+use super::{F, JobKind, Main, PlotTarget, clock};
 
 impl Main {
-    pub(super) fn pdo_page(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// Preset, node, COB-ID and data of the PDO form, for the page or the job dialog.
+    pub(super) fn pdo_frame_fields(&self, dialog: bool, cx: &Context<Self>) -> Div {
         let (view, s) = (cx.entity(), &self.s);
         let mut presets: Vec<(SharedString, Option<usize>)> = PDO_PRESETS
             .iter()
@@ -19,13 +20,20 @@ impl Main {
             .collect();
         presets.push(("Custom".into(), None));
         let preset_label = s.pdo_preset.map_or("Custom", |p| PDO_PRESETS[p].0);
-        let form = h_flex()
+        let [node, cob, data] = if dialog {
+            [F::JobPdoNode, F::JobPdoCob, F::JobPdoData]
+        } else {
+            [F::PdoNode, F::PdoCob, F::PdoData]
+        };
+        h_flex()
             .gap_3()
             .items_end()
             .child(labeled(
                 "Preset",
                 picker(
-                    Button::new("preset").label(preset_label).outline(),
+                    Button::new(if dialog { "job-preset" } else { "preset" })
+                        .label(preset_label)
+                        .outline(),
                     presets,
                     Some(s.pdo_preset),
                     &view,
@@ -38,55 +46,21 @@ impl Main {
                 cx,
             ))
             .when(!s.is_slave(), |d| {
-                d.child(labeled("Node", self.input(F::PdoNode).small().w(px(64.)), cx))
+                d.child(labeled("Node", self.input(node).small().w(px(64.)), cx))
             })
-            .child(labeled("COB-ID", self.input(F::PdoCob).small().w(px(80.)), cx))
-            .child(labeled("Data", self.input(F::PdoData).small(), cx).flex_1())
-            .child(
-                Button::new("pdo-send")
-                    .small()
-                    .primary()
-                    .label("Send")
-                    .on_click(Self::run(cx, |s, _| s.send_pdo())),
-            )
-            .child(div().w(px(12.)))
-            .child(labeled("Every ms", self.input(F::PdoPeriod).small().w(px(80.)), cx))
-            .child(
-                Button::new("pdo-add")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Plus)
-                    .label("Cyclic")
-                    .on_click(Self::run(cx, |s, _| s.add_pdo_job())),
-            );
+            .child(labeled("COB-ID", self.input(cob).small().w(px(80.)), cx))
+            .child(labeled("Data", self.input(data).small(), cx).flex_1())
+    }
 
-        // What cyclic sends do with the data: keep it, write a wave into one field, or run a sequence of edits
-        let pat = &s.pdo.pattern;
-        let wave = !matches!(pat.wave, Wave::Fixed | Wave::Sequence);
-        let pattern = h_flex()
-            .gap_3()
-            .items_end()
-            .child(labeled(
-                "Pattern",
-                picker(
-                    Button::new("wave").label(pat.wave.name()).outline(),
-                    Wave::ALL.iter().map(|w| (w.name().into(), *w)).collect(),
-                    Some(pat.wave),
-                    &view,
-                    |m, w, _, _| m.s.pdo.pattern.wave = w,
-                ),
-                cx,
-            ))
-            .when(wave, |d| {
-                d.child(field_pickers((pat.start, pat.len, pat.kind, pat.big_endian), &view, cx))
-                    .child(labeled("Min", self.input(F::PatMin).small().w(px(80.)), cx))
-                    .child(labeled("Max", self.input(F::PatMax).small().w(px(80.)), cx))
-                    .child(labeled("Period ms", self.input(F::PatPeriod).small().w(px(80.)), cx))
-            })
-            .when(pat.wave == Wave::Sequence, |d| {
-                d.child(labeled("Cycle ms", self.input(F::PatPeriod).small().w(px(80.)), cx))
-                    .child(labeled("Steps", self.input(F::PatSteps).small(), cx).flex_1())
-            });
+    pub(super) fn pdo_page(&self, cx: &Context<Self>) -> impl IntoElement {
+        let s = &self.s;
+        let form = self.pdo_frame_fields(false, cx).child(
+            Button::new("pdo-send")
+                .small()
+                .primary()
+                .label("Send")
+                .on_click(Self::run(cx, |s, _| s.send_pdo())),
+        );
 
         const JOB_COLS: &[Col] = &[
             ("On", 48.),
@@ -187,16 +161,7 @@ impl Main {
             .gap_3()
             .p_3()
             .child(form)
-            .child(pattern)
-            .child(
-                card(
-                    "Cyclic",
-                    Self::start_stop_all(["pdo-all-on", "pdo-all-off"], Session::set_pdo_job, cx),
-                    jobs,
-                    cx,
-                )
-                .flex_1(),
-            )
+            .child(card("Cyclic", Self::cyclic_actions(JobKind::Pdo, cx), jobs, cx).flex_1())
             .child(
                 card(
                     "Received",
