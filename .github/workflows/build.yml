@@ -1,0 +1,146 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOS_SDK: "15.5"
+  MACOS_SDK_SHA256: c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd
+
+jobs:
+  # fxc.exe only runs on Windows, so this short job compiles gpui's D3D11 shaders there.
+  # Everything else, including all three executables, is built on one Linux runner.
+  d3d11-shaders:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile with fxc
+        shell: pwsh
+        run: |
+          $lock = Get-Content Cargo.lock -Raw
+          $version = [regex]::Match($lock, 'name = "gpui-pre-d3d11"\r?\nversion = "([^"]+)"').Groups[1].Value
+          Invoke-WebRequest "https://static.crates.io/crates/gpui-pre-d3d11/gpui-pre-d3d11-$version.crate" -OutFile d3d11.crate
+          tar -xzf d3d11.crate
+          $src = "gpui-pre-d3d11-$version"
+          # Same modules, entry points and flags as the crate's build.rs
+          $list = [regex]::Match((Get-Content "$src/build.rs" -Raw), 'SHADER_MODULES[^=]*=\s*\[([^\]]*)\]').Groups[1].Value
+          $modules = [regex]::Matches($list, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value }
+          if (-not $modules) { throw "No SHADER_MODULES found in $src/build.rs" }
+          $fxc = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          New-Item -ItemType Directory -Force shaders | Out-Null
+          foreach ($m in $modules) {
+            foreach ($stage in @(@('vertex', 'vs'), @('fragment', 'ps'))) {
+              & $fxc /nologo /T "$($stage[1])_4_1" /E "$($m)_$($stage[0])" /Fo "shaders/$($m)_$($stage[1]).cso" /O3 "$src/src/shaders.hlsl"
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+            }
+          }
+          Get-ChildItem shaders
+      - uses: actions/upload-artifact@v4
+        with:
+          name: d3d11-shaders
+          path: shaders
+          if-no-files-found: error
+
+  build:
+    needs: d3d11-shaders
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/.cache/cargo-xwin
+
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev clang lld llvm xvfb mesa-vulkan-drivers libegl1 libgl1-mesa-dri zip python3-venv
+          # clang-cl, lld-link, llvm-lib and llvm-rc for the Windows build
+          llvm-config --bindir >> "$GITHUB_PATH"
+          python3 -m venv ~/.cross
+          ~/.cross/bin/pip install --quiet cargo-xwin cargo-zigbuild
+          echo "$HOME/.cross/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Linux
+        run: |
+          cargo build --release --locked
+          xvfb-run -a timeout 120 target/release/canopen-transceiver --smoke-test
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: d3d11-shaders
+          path: d3d11-shaders
+
+      - name: Windows
+        env:
+          GPUI_SHADERS_DIR: ${{ github.workspace }}/d3d11-shaders
+        run: cargo xwin build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: macOS
+        run: |
+          curl -fsSL -o sdk.tar.xz "https://github.com/joseluisq/macosx-sdks/releases/download/$MACOS_SDK/MacOSX$MACOS_SDK.sdk.tar.xz"
+          echo "$MACOS_SDK_SHA256  sdk.tar.xz" | sha256sum -c
+          tar -xJf sdk.tar.xz && rm sdk.tar.xz
+          export SDKROOT="$PWD/MacOSX$MACOS_SDK.sdk" MACOSX_DEPLOYMENT_TARGET=12.0
+          shaders="$PWD/ci/gpui-pre-apple-$(awk '/^name = "gpui-pre-apple"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock).metal"
+          if [ ! -f "$shaders" ]; then echo "::error::$shaders is missing: run ci/macos-shaders.sh on a Mac"; exit 1; fi
+          # gpui's macOS build script does nothing on a Linux host. The first pass creates its OUT_DIR
+          # and fails on the missing shader file; the second one finishes with the file in place.
+          cargo zigbuild --release --locked --target aarch64-apple-darwin || true
+          find target/aarch64-apple-darwin/release/build -path '*gpui-pre-apple*' -type d -name out \
+            -exec cp "$shaders" {}/stitched_shaders.metal \;
+          cargo zigbuild --release --locked --target aarch64-apple-darwin
+
+      - name: Package
+        run: |
+          version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          mkdir -p out mac
+          tar -czf out/CANopenTransceiver-linux-x64.tar.gz -C target/release canopen-transceiver canopen-emulator
+          (cd target/x86_64-pc-windows-msvc/release && zip -q "$GITHUB_WORKSPACE/out/CANopenTransceiver-windows-x64.zip" canopen-transceiver.exe canopen-emulator.exe)
+          app="mac/CANopen Transceiver.app/Contents"
+          mkdir -p "$app/MacOS" "$app/Resources"
+          cp target/aarch64-apple-darwin/release/canopen-transceiver "$app/MacOS/"
+          cp assets/icon.icns "$app/Resources/"
+          sed "s/@VERSION@/$version/" assets/Info.plist > "$app/Info.plist"
+          cp target/aarch64-apple-darwin/release/canopen-emulator mac/
+          (cd mac && zip -qry "$GITHUB_WORKSPACE/out/CANopenTransceiver-macos-arm64.zip" .)
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CANopenTransceiver
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CANopenTransceiver
+          path: out
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true

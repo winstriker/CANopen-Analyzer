@@ -1,0 +1,932 @@
+//! Everything the window shows and does, without the UI, so it can be tested headless.
+//! The UI calls `poll` every millisecond and re-renders when it returns true.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::bus::{CanBus, Frame, now};
+use crate::emulator::{EmulatedNode, Od};
+use crate::protocol::*;
+use crate::sdo::{SdoClient, SdoError};
+
+pub const TRACE_LIMIT: usize = 5000;
+pub const LOG_LIMIT: usize = 500;
+pub const PLOT_HISTORY: usize = 2000;
+
+pub const COMMON_OBJECTS: [(&str, u16, u8, DataType); 12] = [
+    ("Device type", 0x1000, 0, DataType::U32),
+    ("Error register", 0x1001, 0, DataType::U8),
+    ("Device name", 0x1008, 0, DataType::Str),
+    ("Hardware version", 0x1009, 0, DataType::Str),
+    ("Software version", 0x100A, 0, DataType::Str),
+    ("Heartbeat time", 0x1017, 0, DataType::U16),
+    ("Vendor-ID", 0x1018, 1, DataType::U32),
+    ("Product code", 0x1018, 2, DataType::U32),
+    ("Revision", 0x1018, 3, DataType::U32),
+    ("Serial number", 0x1018, 4, DataType::U32),
+    ("TPDO1 COB-ID", 0x1800, 1, DataType::U32),
+    ("TPDO1 event timer", 0x1800, 5, DataType::U16),
+];
+
+/// PDO presets: RPDO1-4 then TPDO1-4.
+pub const PDO_PRESETS: [(&str, u16); 8] = [
+    ("RPDO1", RPDO_BASE[0]),
+    ("RPDO2", RPDO_BASE[1]),
+    ("RPDO3", RPDO_BASE[2]),
+    ("RPDO4", RPDO_BASE[3]),
+    ("TPDO1", TPDO_BASE[0]),
+    ("TPDO2", TPDO_BASE[1]),
+    ("TPDO3", TPDO_BASE[2]),
+    ("TPDO4", TPDO_BASE[3]),
+];
+
+// ---------------------------------------------------------------- workspace file (same JSON as the Python version)
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    #[default]
+    Master,
+    Slave,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Op {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Connection {
+    pub iface: String,
+    pub channel: String,
+    pub bitrate: u32,
+    pub mode: Mode,
+    pub slave_node: u8,
+    pub emulator: bool,
+    pub emu_node: u8,
+}
+
+impl Default for Connection {
+    fn default() -> Self {
+        Self {
+            iface: "virtual".into(),
+            channel: "local".into(),
+            bitrate: 500_000,
+            mode: Mode::Master,
+            slave_node: 1,
+            emulator: true,
+            emu_node: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SdoForm {
+    pub node: u8,
+    pub index: String,
+    pub sub: String,
+    #[serde(rename = "type")]
+    pub dtype: DataType,
+    pub value: String,
+    pub timeout_ms: u64,
+    pub period_ms: u64,
+}
+
+impl Default for SdoForm {
+    fn default() -> Self {
+        Self {
+            node: 1,
+            index: "0x1008".into(),
+            sub: "0x00".into(),
+            dtype: DataType::Str,
+            value: String::new(),
+            timeout_ms: 1000,
+            period_ms: 1000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PdoForm {
+    pub node: u8,
+    pub cob: String,
+    #[serde(rename = "data_hex")]
+    pub data: String,
+    pub period_ms: u64,
+}
+
+impl Default for PdoForm {
+    fn default() -> Self {
+        Self {
+            node: 1,
+            cob: "0x201".into(),
+            data: "00 00 00 00 00 00 00 00".into(),
+            period_ms: 100,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NmtForm {
+    pub node: u8,
+    #[serde(rename = "broadcast_all")]
+    pub all: bool,
+    pub sync_period_ms: u64,
+}
+
+impl Default for NmtForm {
+    fn default() -> Self {
+        Self {
+            node: 1,
+            all: false,
+            sync_period_ms: 1000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SdoJobFile {
+    pub op: Op,
+    pub node: u8,
+    pub index: u16,
+    pub sub: u8,
+    pub dtype: DataType,
+    #[serde(default)]
+    pub payload_hex: String,
+    #[serde(default = "default_period")]
+    pub period_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PdoJobFile {
+    pub cob: u16,
+    #[serde(default)]
+    pub data_hex: String,
+    #[serde(default = "default_period")]
+    pub period_ms: u64,
+}
+
+fn default_period() -> u64 {
+    1000
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Workspace {
+    pub version: u32,
+    pub connection: Connection,
+    pub sdo: SdoForm,
+    pub sdo_cyclic: Vec<SdoJobFile>,
+    pub pdo: PdoForm,
+    pub pdo_cyclic: Vec<PdoJobFile>,
+    pub nmt: NmtForm,
+    pub trace_filter: String,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Session::default().workspace()
+    }
+}
+
+fn plain_hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------- runtime state
+
+pub struct SdoJob {
+    pub id: u64,
+    pub op: Op,
+    pub node: u8,
+    pub index: u16,
+    pub sub: u8,
+    pub dtype: DataType,
+    pub payload: Vec<u8>,
+    pub period_ms: u64,
+    pub active: bool,
+    pub count: u64,
+    pub updated: Option<f64>,
+    pub result: String,
+    pub ok: bool,
+    pub samples: VecDeque<(f64, f64)>, // (timestamp, value) for the plot
+    busy: bool,                        // queued or in flight: due ticks are skipped until it completes
+    next: Instant,
+}
+
+impl SdoJob {
+    pub fn plottable(&self) -> bool {
+        self.op == Op::Read && self.dtype.size().is_some()
+    }
+}
+
+pub struct PdoJob {
+    pub id: u64,
+    pub cob: u16,
+    pub data: Vec<u8>,
+    pub period_ms: u64,
+    pub active: bool,
+    pub count: u64,
+    next: Instant,
+}
+
+pub struct RxPdo {
+    pub data: Vec<u8>,
+    pub count: u64,
+    pub period_ms: Option<f64>,
+    pub last: f64,
+    pub history: VecDeque<(f64, Vec<u8>)>, // for the plot
+}
+
+#[derive(Default)]
+pub struct NodeInfo {
+    pub state: Option<u8>,
+    pub heartbeat: Option<f64>,
+    pub emcy: Option<(f64, u16, u8)>, // time, error code, error register
+}
+
+pub struct LogEntry {
+    pub ts: f64,
+    pub node: u8,
+    pub op: Op,
+    pub index: u16,
+    pub sub: u8,
+    pub dtype: DataType,
+    pub result: String,
+    pub ok: bool,
+}
+
+struct Request {
+    job: Option<u64>, // None = one-shot from the form
+    op: Op,
+    node: u8,
+    index: u16,
+    sub: u8,
+    dtype: DataType,
+    payload: Vec<u8>,
+}
+
+struct Done {
+    req: Request,
+    ok: bool,
+    text: String,
+    raw: Option<Vec<u8>>,
+    ts: f64,
+}
+
+/// An open connection. Dropping it closes everything.
+struct Link {
+    bus: Arc<CanBus>,
+    rx: Receiver<Frame>,
+    sdo: Option<Arc<SdoClient>>,
+    requests: Option<Sender<Request>>,
+    results: Receiver<Done>,
+    slave: Option<EmulatedNode>,
+    emulator: Option<EmulatedNode>,
+}
+
+fn transfer(sdo: &SdoClient, r: &Request) -> (bool, String, Option<Vec<u8>>) {
+    let result = match r.op {
+        Op::Read => sdo.upload(r.node, r.index, r.sub).map(|raw| {
+            let text = decode_value(r.dtype, &raw).unwrap_or_else(|e| e);
+            (format!("{text}   [{}]", hex(&raw)), Some(raw))
+        }),
+        Op::Write => sdo
+            .download(r.node, r.index, r.sub, &r.payload)
+            .map(|()| (format!("OK   [{}]", hex(&r.payload)), None)),
+    };
+    match result {
+        Ok((text, raw)) => (true, text, raw),
+        Err(SdoError::Abort { code, .. }) => (false, format!("Abort 0x{code:08X}: {}", abort_text(code)), None),
+        Err(SdoError::Other(msg)) => (false, msg, None),
+    }
+}
+
+/// Decoded value of an OD entry, raw hex if it doesn't decode.
+pub fn od_text(dtype: DataType, raw: &[u8]) -> String {
+    decode_value(dtype, raw).unwrap_or_else(|_| hex(raw))
+}
+
+#[derive(Default)]
+pub struct Session {
+    pub conn: Connection,
+    pub sdo: SdoForm,
+    pub pdo: PdoForm,
+    pub nmt: NmtForm,
+    pub trace_filter: String,
+    pub trace_paused: bool,
+    pub pdo_preset: Option<usize>, // index into PDO_PRESETS, None = custom COB-ID
+    pub sdo_jobs: Vec<SdoJob>,
+    pub pdo_jobs: Vec<PdoJob>,
+    pub sdo_log: VecDeque<LogEntry>, // newest first
+    pub trace: VecDeque<Frame>,
+    pub pdos: BTreeMap<u16, RxPdo>,
+    pub nodes: BTreeMap<u8, NodeInfo>,
+    pub rx_count: u64,
+    pub tx_count: u64,
+    pub sdo_busy: bool,
+    pub sync_on: bool,
+    pub od_selected: Option<(u16, u8)>,
+    pub od_value: String,
+    /// Problems found while polling (a cyclic send failed...), for the UI to show and clear.
+    pub messages: Vec<String>,
+    next_sync: Option<Instant>,
+    next_id: u64,
+    link: Option<Link>,
+}
+
+const NOT_CONNECTED: &str = "Not connected";
+
+impl Session {
+    pub fn new() -> Self {
+        let mut s = Self {
+            pdo_preset: Some(0),
+            ..Default::default()
+        };
+        s.update_pdo_cob();
+        s
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.link.is_some()
+    }
+
+    pub fn is_slave(&self) -> bool {
+        self.conn.mode == Mode::Slave
+    }
+
+    pub fn slave(&self) -> Option<&EmulatedNode> {
+        self.link.as_ref()?.slave.as_ref()
+    }
+
+    pub fn emulator(&self) -> Option<&EmulatedNode> {
+        self.link.as_ref()?.emulator.as_ref()
+    }
+
+    // ------------------------------------------------------------ connection
+
+    pub fn connect(&mut self) -> Result<(), String> {
+        if self.link.is_some() {
+            return Ok(());
+        }
+        let c = self.conn.clone();
+        let (iface, channel_name) = (c.iface.trim(), c.channel.trim());
+        let open = || CanBus::open(iface, channel_name, c.bitrate);
+        let link = (|| -> Result<Link, String> {
+            let bus = open()?;
+            let (results_tx, results) = channel();
+            let mut link = Link {
+                bus: bus.clone(),
+                rx: bus.subscribe(),
+                sdo: None,
+                requests: None,
+                results,
+                slave: None,
+                emulator: None,
+            };
+            if c.mode == Mode::Slave {
+                link.slave = Some(EmulatedNode::start(bus, c.slave_node)?);
+                return Ok(link);
+            }
+            let sdo = Arc::new(SdoClient::new(bus, Duration::from_millis(self.sdo.timeout_ms)));
+            let (requests, queue) = channel::<Request>();
+            let worker_sdo = sdo.clone();
+            // One worker runs every SDO transfer in order (the SDO channel is serial anyway).
+            std::thread::spawn(move || {
+                for req in queue {
+                    let (ok, text, raw) = transfer(&worker_sdo, &req);
+                    if results_tx
+                        .send(Done {
+                            req,
+                            ok,
+                            text,
+                            raw,
+                            ts: now(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            link.sdo = Some(sdo);
+            link.requests = Some(requests);
+            if c.emulator {
+                link.emulator = Some(EmulatedNode::start(open()?, c.emu_node)?);
+            }
+            Ok(link)
+        })()
+        .map_err(|e| format!("Could not open {iface}:{channel_name}: {e}"))?;
+        self.link = Some(link);
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self) {
+        for j in &mut self.sdo_jobs {
+            j.active = false;
+            j.busy = false;
+        }
+        for j in &mut self.pdo_jobs {
+            j.active = false;
+        }
+        self.sync_on = false;
+        self.sdo_busy = false;
+        self.od_selected = None;
+        self.link = None;
+    }
+
+    fn bus(&self) -> Result<Arc<CanBus>, String> {
+        self.link
+            .as_ref()
+            .map(|l| l.bus.clone())
+            .ok_or_else(|| NOT_CONNECTED.to_string())
+    }
+
+    pub fn send(&self, cob: u16, data: &[u8]) -> Result<(), String> {
+        self.bus()?
+            .send(cob, data, false)
+            .map_err(|e| format!("Send failed: {e}"))
+    }
+
+    // ------------------------------------------------------------ SDO
+
+    pub fn set_sdo_timeout(&mut self, ms: u64) {
+        self.sdo.timeout_ms = ms;
+        if let Some(sdo) = self.link.as_ref().and_then(|l| l.sdo.as_ref()) {
+            sdo.set_timeout(Duration::from_millis(ms));
+        }
+    }
+
+    pub fn pick_common(&mut self, i: usize) {
+        let (_, index, sub, dtype) = COMMON_OBJECTS[i];
+        self.sdo.index = format!("0x{index:04X}");
+        self.sdo.sub = format!("0x{sub:02X}");
+        self.sdo.dtype = dtype;
+    }
+
+    /// Copies the object of an SDO log row back into the form.
+    pub fn recall_log(&mut self, i: usize) {
+        if let Some(e) = self.sdo_log.get(i) {
+            self.sdo.index = format!("0x{:04X}", e.index);
+            self.sdo.sub = format!("0x{:02X}", e.sub);
+            self.sdo.dtype = e.dtype;
+        }
+    }
+
+    fn sdo_request(&self, op: Op) -> Result<Request, String> {
+        let (index, sub) = (parse_int(&self.sdo.index)?, parse_int(&self.sdo.sub)?);
+        let (Ok(index), Ok(sub)) = (u16::try_from(index), u8::try_from(sub)) else {
+            return Err("Index must be 0..0xFFFF and sub-index 0..0xFF".into());
+        };
+        let payload = if op == Op::Write {
+            encode_value(self.sdo.dtype, &self.sdo.value)?
+        } else {
+            Vec::new()
+        };
+        Ok(Request {
+            job: None,
+            op,
+            node: self.sdo.node,
+            index,
+            sub,
+            dtype: self.sdo.dtype,
+            payload,
+        })
+    }
+
+    /// One read or write with the values in the form.
+    pub fn sdo_transfer(&mut self, op: Op) -> Result<(), String> {
+        let requests = self
+            .link
+            .as_ref()
+            .and_then(|l| l.requests.clone())
+            .ok_or(NOT_CONNECTED)?;
+        let req = self.sdo_request(op)?;
+        self.sdo_busy = true;
+        let _ = requests.send(req);
+        Ok(())
+    }
+
+    pub fn add_sdo_job(&mut self, op: Op) -> Result<(), String> {
+        let r = self.sdo_request(op)?;
+        self.push_sdo_job(op, r.node, r.index, r.sub, r.dtype, r.payload, self.sdo.period_ms);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_sdo_job(
+        &mut self,
+        op: Op,
+        node: u8,
+        index: u16,
+        sub: u8,
+        dtype: DataType,
+        payload: Vec<u8>,
+        period_ms: u64,
+    ) {
+        self.next_id += 1;
+        let period_ms = period_ms.max(1);
+        self.sdo_jobs.push(SdoJob {
+            id: self.next_id,
+            op,
+            node,
+            index,
+            sub,
+            dtype,
+            payload,
+            period_ms,
+            active: self.is_connected(),
+            count: 0,
+            updated: None,
+            result: String::new(),
+            ok: true,
+            samples: VecDeque::new(),
+            busy: false,
+            next: Instant::now() + Duration::from_millis(period_ms),
+        });
+    }
+
+    pub fn set_sdo_job(&mut self, id: u64, on: bool) -> Result<(), String> {
+        if on && !self.is_connected() {
+            return Err(NOT_CONNECTED.into());
+        }
+        for j in self.sdo_jobs.iter_mut().filter(|j| j.id == id || id == 0) {
+            j.active = on;
+            j.next = Instant::now() + Duration::from_millis(j.period_ms);
+        }
+        Ok(())
+    }
+
+    pub fn remove_sdo_job(&mut self, id: u64) {
+        self.sdo_jobs.retain(|j| j.id != id);
+    }
+
+    pub fn clear_samples(&mut self, id: u64) {
+        if let Some(j) = self.sdo_jobs.iter_mut().find(|j| j.id == id) {
+            j.samples.clear();
+        }
+    }
+
+    // ------------------------------------------------------------ PDO
+
+    /// Recomputes the COB-ID of the selected preset: for our own node in slave mode, else the PDO node.
+    pub fn update_pdo_cob(&mut self) {
+        if let Some(p) = self.pdo_preset {
+            let node = if self.is_slave() {
+                self.conn.slave_node
+            } else {
+                self.pdo.node
+            };
+            self.pdo.cob = format!("0x{:03X}", PDO_PRESETS[p].1 + node as u16);
+        }
+    }
+
+    fn pdo_frame(&self) -> Result<(u16, Vec<u8>), String> {
+        let cob = parse_int(&self.pdo.cob)?;
+        let data = parse_hex_bytes(&self.pdo.data)?;
+        match u16::try_from(cob) {
+            Ok(cob) if cob <= 0x7FF && data.len() <= 8 => Ok((cob, data)),
+            _ => Err("COB-ID must be 0x000..0x7FF and data at most 8 bytes".into()),
+        }
+    }
+
+    pub fn send_pdo(&mut self) -> Result<(), String> {
+        let (cob, data) = self.pdo_frame()?;
+        self.send(cob, &data)
+    }
+
+    pub fn add_pdo_job(&mut self) -> Result<(), String> {
+        let (cob, data) = self.pdo_frame()?;
+        self.push_pdo_job(cob, data, self.pdo.period_ms);
+        Ok(())
+    }
+
+    fn push_pdo_job(&mut self, cob: u16, data: Vec<u8>, period_ms: u64) {
+        self.next_id += 1;
+        let period_ms = period_ms.max(1);
+        self.pdo_jobs.push(PdoJob {
+            id: self.next_id,
+            cob,
+            data,
+            period_ms,
+            active: self.is_connected(),
+            count: 0,
+            next: Instant::now() + Duration::from_millis(period_ms),
+        });
+    }
+
+    /// `id` 0 = every job.
+    pub fn set_pdo_job(&mut self, id: u64, on: bool) -> Result<(), String> {
+        if on && !self.is_connected() {
+            return Err(NOT_CONNECTED.into());
+        }
+        for j in self.pdo_jobs.iter_mut().filter(|j| j.id == id || id == 0) {
+            j.active = on;
+            j.next = Instant::now() + Duration::from_millis(j.period_ms);
+        }
+        Ok(())
+    }
+
+    pub fn remove_pdo_job(&mut self, id: u64) {
+        self.pdo_jobs.retain(|j| j.id != id);
+    }
+
+    pub fn clear_pdos(&mut self) {
+        self.pdos.clear();
+    }
+
+    // ------------------------------------------------------------ NMT / SYNC
+
+    pub fn send_nmt(&mut self, cmd: u8) -> Result<(), String> {
+        let (cob, data) = nmt_frame(cmd, if self.nmt.all { 0 } else { self.nmt.node });
+        self.send(cob, &data)
+    }
+
+    pub fn send_sync(&self) -> Result<(), String> {
+        self.send(SYNC, &[])
+    }
+
+    pub fn set_sync(&mut self, on: bool) -> Result<(), String> {
+        if on && !self.is_connected() {
+            return Err(NOT_CONNECTED.into());
+        }
+        self.sync_on = on;
+        self.next_sync = Some(Instant::now() + Duration::from_millis(self.nmt.sync_period_ms.max(1)));
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ slave object dictionary
+
+    pub fn od(&self) -> Option<(u8, Od)> {
+        self.slave().map(|s| s.snapshot())
+    }
+
+    pub fn od_select(&mut self, key: (u16, u8)) {
+        let Some((_, od)) = self.od() else { return };
+        let Some(entry) = od.get(&key) else { return };
+        let text = od_text(entry.dtype, &entry.value);
+        // unsigned values show as "4660 (0x1234)": keep just the number so it can be re-entered
+        self.od_value = match entry.dtype {
+            DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64 => text.split(" (").next().unwrap().into(),
+            _ => text,
+        };
+        self.od_selected = Some(key);
+    }
+
+    pub fn od_set(&mut self) -> Result<(), String> {
+        let (Some(key), Some((_, od))) = (self.od_selected, self.od()) else {
+            return Err("Select an entry first".into());
+        };
+        let value = encode_value(od[&key].dtype, &self.od_value)?;
+        self.slave().unwrap().set_value(key.0, key.1, value)
+    }
+
+    // ------------------------------------------------------------ trace
+
+    /// Filter: COB-IDs in hex or name fragments ("185 705", "SDO", "PDO", ...); any token matches.
+    pub fn trace_matches(&self, f: &Frame) -> bool {
+        let filter = self.trace_filter.trim().to_uppercase();
+        if filter.is_empty() {
+            return true;
+        }
+        let name = describe_cob_id(f.cob_id).to_uppercase();
+        filter
+            .split_whitespace()
+            .any(|tok| name.contains(tok) || u16::from_str_radix(tok.trim_start_matches("0X"), 16) == Ok(f.cob_id))
+    }
+
+    // ------------------------------------------------------------ polling
+
+    /// Handles received frames and finished transfers and runs due cyclic jobs. True if anything changed.
+    pub fn poll(&mut self) -> bool {
+        let Some(link) = &self.link else { return false };
+        let results: Vec<Done> = link.results.try_iter().collect();
+        let frames: Vec<Frame> = link.rx.try_iter().collect();
+        let (bus, requests) = (link.bus.clone(), link.requests.clone());
+        let mut changed = !results.is_empty() || !frames.is_empty();
+        for done in results {
+            self.on_done(done);
+        }
+        for f in frames {
+            self.on_frame(f);
+        }
+
+        let now = Instant::now();
+        let due = |next: &mut Instant, period: u64| {
+            if now < *next {
+                return false;
+            }
+            *next += Duration::from_millis(period);
+            if *next <= now {
+                *next = now + Duration::from_millis(period); // fell behind: don't burst
+            }
+            true
+        };
+        for j in self.pdo_jobs.iter_mut().filter(|j| j.active) {
+            if due(&mut j.next, j.period_ms) {
+                changed = true;
+                match bus.send(j.cob, &j.data, false) {
+                    Ok(()) => j.count += 1,
+                    Err(e) => {
+                        j.active = false;
+                        self.messages.push(format!("PDO 0x{:03X} stopped: {e}", j.cob));
+                    }
+                }
+            }
+        }
+        if let Some(requests) = requests {
+            for j in self.sdo_jobs.iter_mut().filter(|j| j.active) {
+                if due(&mut j.next, j.period_ms) && !j.busy {
+                    j.busy = true;
+                    let (op, node, index, sub, dtype, payload) =
+                        (j.op, j.node, j.index, j.sub, j.dtype, j.payload.clone());
+                    let _ = requests.send(Request {
+                        job: Some(j.id),
+                        op,
+                        node,
+                        index,
+                        sub,
+                        dtype,
+                        payload,
+                    });
+                }
+            }
+        }
+        if let (true, Some(next)) = (self.sync_on, self.next_sync.as_mut())
+            && due(next, self.nmt.sync_period_ms.max(1))
+        {
+            changed = true;
+            if let Err(e) = bus.send(SYNC, &[], false) {
+                self.sync_on = false;
+                self.messages.push(format!("SYNC stopped: {e}"));
+            }
+        }
+        changed
+    }
+
+    fn on_done(&mut self, d: Done) {
+        let Some(id) = d.req.job else {
+            self.sdo_busy = false;
+            let r = d.req;
+            self.sdo_log.push_front(LogEntry {
+                ts: d.ts,
+                node: r.node,
+                op: r.op,
+                index: r.index,
+                sub: r.sub,
+                dtype: r.dtype,
+                result: d.text,
+                ok: d.ok,
+            });
+            self.sdo_log.truncate(LOG_LIMIT);
+            return;
+        };
+        let Some(j) = self.sdo_jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        }; // removed while in flight
+        j.busy = false;
+        j.count += 1;
+        j.updated = Some(d.ts);
+        j.result = d.text;
+        j.ok = d.ok;
+        if let Some(v) = d.raw.as_deref().and_then(|raw| decode_numeric(j.dtype, raw)) {
+            j.samples.push_back((d.ts, v));
+            if j.samples.len() > PLOT_HISTORY {
+                j.samples.pop_front();
+            }
+        }
+    }
+
+    fn on_frame(&mut self, f: Frame) {
+        if f.rx {
+            self.rx_count += 1;
+        } else {
+            self.tx_count += 1;
+        }
+        let cob = f.cob_id;
+        if f.rx && is_pdo(cob) {
+            let pdo = self.pdos.entry(cob).or_insert(RxPdo {
+                data: Vec::new(),
+                count: 0,
+                period_ms: None,
+                last: f.ts,
+                history: VecDeque::new(),
+            });
+            pdo.period_ms = (pdo.count > 0).then_some((f.ts - pdo.last) * 1000.0);
+            pdo.count += 1;
+            pdo.last = f.ts;
+            pdo.data = f.data.clone();
+            pdo.history.push_back((f.ts, f.data.clone()));
+            if pdo.history.len() > PLOT_HISTORY {
+                pdo.history.pop_front();
+            }
+        } else if f.rx && cob > HEARTBEAT && cob <= HEARTBEAT + 127 && !f.data.is_empty() {
+            let node = self.nodes.entry((cob - HEARTBEAT) as u8).or_default();
+            node.state = Some(f.data[0]);
+            node.heartbeat = Some(f.ts);
+        } else if f.rx && cob > EMCY && cob <= EMCY + 127 && f.data.len() >= 3 {
+            let code = u16::from_le_bytes([f.data[0], f.data[1]]);
+            self.nodes.entry((cob - EMCY) as u8).or_default().emcy = Some((f.ts, code, f.data[2]));
+        }
+        if !self.trace_paused {
+            self.trace.push_back(f);
+            if self.trace.len() > TRACE_LIMIT {
+                self.trace.pop_front();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ workspace
+
+    pub fn workspace(&self) -> Workspace {
+        Workspace {
+            version: 1,
+            connection: self.conn.clone(),
+            sdo: self.sdo.clone(),
+            sdo_cyclic: self
+                .sdo_jobs
+                .iter()
+                .map(|j| SdoJobFile {
+                    op: j.op,
+                    node: j.node,
+                    index: j.index,
+                    sub: j.sub,
+                    dtype: j.dtype,
+                    payload_hex: plain_hex(&j.payload),
+                    period_ms: j.period_ms,
+                })
+                .collect(),
+            pdo: self.pdo.clone(),
+            pdo_cyclic: self
+                .pdo_jobs
+                .iter()
+                .map(|j| PdoJobFile {
+                    cob: j.cob,
+                    data_hex: plain_hex(&j.data),
+                    period_ms: j.period_ms,
+                })
+                .collect(),
+            nmt: self.nmt.clone(),
+            trace_filter: self.trace_filter.clone(),
+        }
+    }
+
+    pub fn apply_workspace(&mut self, ws: Workspace) -> Result<(), String> {
+        self.disconnect();
+        let clamp = |n: u8| n.clamp(1, 127);
+        self.conn = ws.connection;
+        self.conn.slave_node = clamp(self.conn.slave_node);
+        self.conn.emu_node = clamp(self.conn.emu_node);
+        self.sdo = ws.sdo;
+        self.sdo.node = clamp(self.sdo.node);
+        self.pdo = ws.pdo;
+        self.pdo.node = clamp(self.pdo.node);
+        self.nmt = ws.nmt;
+        self.nmt.node = clamp(self.nmt.node);
+        self.trace_filter = ws.trace_filter;
+        self.pdo_preset = None; // keep the COB-ID from the file
+        self.sdo_jobs.clear();
+        for j in ws.sdo_cyclic {
+            let payload = parse_hex_bytes(&j.payload_hex)?;
+            self.push_sdo_job(j.op, clamp(j.node), j.index, j.sub, j.dtype, payload, j.period_ms);
+        }
+        self.pdo_jobs.clear();
+        for j in ws.pdo_cyclic {
+            if j.cob > 0x7FF {
+                return Err(format!("Invalid COB-ID 0x{:X}", j.cob));
+            }
+            self.push_pdo_job(j.cob, parse_hex_bytes(&j.data_hex)?, j.period_ms);
+        }
+        Ok(())
+    }
+
+    pub fn load_json(&mut self, json: &str) -> Result<(), String> {
+        let ws: Workspace = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        self.apply_workspace(ws)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(&self.workspace()).unwrap()
+    }
+
+    /// Clears jobs, logs and forms; keeps the connection setup and the node-IDs.
+    pub fn new_workspace(&mut self) {
+        self.disconnect();
+        let nodes = (self.sdo.node, self.pdo.node, self.nmt.node);
+        *self = Self {
+            conn: std::mem::take(&mut self.conn),
+            ..Self::new()
+        };
+        (self.sdo.node, self.pdo.node, self.nmt.node) = nodes;
+        self.update_pdo_cob();
+    }
+}

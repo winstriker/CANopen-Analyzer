@@ -1,0 +1,28 @@
+[package]
+name = "canopen-transceiver"
+version = "0.2.0"
+edition = "2024"
+description = "Desktop CANopen (CiA 301) transceiver: SDO, PDO, NMT, SYNC and an emulated node"
+
+[features]
+# CANOPEN_SCREENSHOT=<prefix> saves <prefix>-<page>.png of every page, then quits
+screenshot = ["gpui-kit/test-support"]
+
+[dependencies]
+dirs = "7.0.0"
+gpui-kit = "0.13"
+jiff = "1.1.0"
+libloading = "0.9.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+serialport = { version = "4.10.1", default-features = false }
+socket2 = { version = "0.6.5", features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socketcan = "4.0.0"
+
+[dev-dependencies]
+gpui-kit = { version = "0.13", features = ["test-support"] }
+
+[build-dependencies]
+embed-resource = "3"

@@ -1,0 +1,5 @@
+/target
+
+# Local AI agent memory (AGENTS.md is a symlink to .claude/CLAUDE.md)
+/.claude/
+/AGENTS.md
