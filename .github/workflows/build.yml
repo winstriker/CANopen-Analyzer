@@ -2,9 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -99,14 +97,10 @@ jobs:
           echo "$MACOS_SDK_SHA256  sdk.tar.xz" | sha256sum -c
           tar -xJf sdk.tar.xz && rm sdk.tar.xz
           export SDKROOT="$PWD/MacOSX$MACOS_SDK.sdk" MACOSX_DEPLOYMENT_TARGET=12.0
-          shaders="$PWD/ci/gpui-pre-apple-$(awk '/^name = "gpui-pre-apple"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock).metal"
-          if [ ! -f "$shaders" ]; then echo "::error::$shaders is missing: run ci/macos-shaders.sh on a Mac"; exit 1; fi
-          # gpui's macOS build script does nothing on a Linux host. The first pass creates its OUT_DIR
-          # and fails on the missing shader file; the second one finishes with the file in place.
-          cargo zigbuild --release --locked --target aarch64-apple-darwin || true
-          find target/aarch64-apple-darwin/release/build -path '*gpui-pre-apple*' -type d -name out \
-            -exec cp "$shaders" {}/stitched_shaders.metal \;
-          cargo zigbuild --release --locked --target aarch64-apple-darwin
+          export METAL_SHADERS="$PWD/ci/gpui-pre-apple-$(awk '/^name = "gpui-pre-apple"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock).metal"
+          if [ ! -f "$METAL_SHADERS" ]; then echo "::error::$METAL_SHADERS is missing: run ci/macos-shaders.sh on a Mac"; exit 1; fi
+          # gpui's macOS build script does nothing on a Linux host; the wrapper supplies its shader file
+          RUSTC_WRAPPER="$PWD/ci/rustc-wrapper.sh" cargo zigbuild --release --locked --target aarch64-apple-darwin
 
       - name: Package
         run: |
