@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use canopen_transceiver::protocol::FieldKind;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
@@ -33,6 +34,81 @@ pub(super) fn picker<V: 'static, T: Clone + PartialEq + 'static>(
                 )
             })
         })
+}
+
+/// A view with a PDO byte field to edit: (start byte, bytes, type, big-endian).
+pub(super) trait FieldEditor: 'static {
+    fn field_mut(&mut self) -> (&mut usize, &mut usize, &mut FieldKind, &mut bool);
+}
+
+/// Start byte, byte count, byte order and type pickers for `view`'s byte field, now `(start, len, kind, big_endian)`.
+pub(super) fn field_pickers<V: FieldEditor>(
+    (start, len, kind, big_endian): (usize, usize, FieldKind, bool),
+    view: &Entity<V>,
+    cx: &App,
+) -> Div {
+    h_flex()
+        .gap_3()
+        .child(labeled(
+            "Start byte",
+            picker(
+                Button::new("start").label(start.to_string()).outline(),
+                (0..8).map(|i| (i.to_string().into(), i)).collect(),
+                Some(start),
+                view,
+                |v, x, _, _| {
+                    let (start, len, _, _) = v.field_mut();
+                    *start = x;
+                    *len = (*len).min(8 - x);
+                },
+            ),
+            cx,
+        ))
+        .child(labeled(
+            "Bytes",
+            picker(
+                Button::new("len").label(len.to_string()).outline(),
+                (1..=8 - start).map(|i| (i.to_string().into(), i)).collect(),
+                Some(len),
+                view,
+                |v, x, _, _| *v.field_mut().1 = x,
+            ),
+            cx,
+        ))
+        .child(labeled(
+            "Order",
+            picker(
+                Button::new("order")
+                    .label(if big_endian { "Big-endian" } else { "Little-endian" })
+                    .outline(),
+                vec![("Little-endian".into(), false), ("Big-endian".into(), true)],
+                Some(big_endian),
+                view,
+                |v, x, _, _| *v.field_mut().3 = x,
+            ),
+            cx,
+        ))
+        .child(labeled(
+            "Type",
+            picker(
+                Button::new("kind").label(format!("{kind:?}")).outline(),
+                vec![
+                    ("Unsigned".into(), FieldKind::Unsigned),
+                    ("Signed".into(), FieldKind::Signed),
+                    ("Float".into(), FieldKind::Float),
+                ],
+                Some(kind),
+                view,
+                |v, x, _, _| {
+                    let (start, len, kind, _) = v.field_mut();
+                    *kind = x;
+                    if x == FieldKind::Float && *len != 4 && *len != 8 {
+                        *len = 4.min(8 - *start);
+                    }
+                },
+            ),
+            cx,
+        ))
 }
 
 /// Small muted text: captions and input prefixes/suffixes.

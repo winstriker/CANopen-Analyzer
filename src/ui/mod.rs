@@ -30,7 +30,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use plot::PlotView;
+use plot::{PlotField, PlotView};
 #[cfg(feature = "screenshot")]
 use prefs::PrefsWindow;
 use prefs::{Prefs, apply_theme, open_preferences};
@@ -133,6 +133,10 @@ enum F {
     PdoCob,
     PdoData,
     PdoPeriod,
+    PatMin,
+    PatMax,
+    PatPeriod,
+    PatSteps,
     NmtNode,
     SyncPeriod,
     TraceFilter,
@@ -143,7 +147,7 @@ type Get = fn(&Session) -> String;
 type Set = fn(&mut Session, &str);
 
 /// (placeholder, read from session, write to session), in `F` order.
-fn bindings() -> [(&'static str, Get, Set); 17] {
+fn bindings() -> [(&'static str, Get, Set); 21] {
     [
         ("Channel", |s| s.conn.channel.clone(), |s, v| s.conn.channel = v.into()),
         (
@@ -231,6 +235,26 @@ fn bindings() -> [(&'static str, Get, Set); 17] {
                 }
             },
         ),
+        ("0", |s| s.pdo.pattern.min.clone(), |s, v| s.pdo.pattern.min = v.into()),
+        (
+            "255",
+            |s| s.pdo.pattern.max.clone(),
+            |s, v| s.pdo.pattern.max = v.into(),
+        ),
+        (
+            "1000",
+            |s| s.pdo.pattern.period_ms.to_string(),
+            |s, v| {
+                if let Some(n) = num(v, 1, 3_600_000) {
+                    s.pdo.pattern.period_ms = n
+                }
+            },
+        ),
+        (
+            "0: 0=01; 500: 0=02 4=FFFF",
+            |s| s.pdo.pattern.steps.clone(),
+            |s, v| s.pdo.pattern.steps = v.into(),
+        ),
         (
             "1",
             |s| s.nmt.node.to_string(),
@@ -274,7 +298,10 @@ enum Page {
 #[derive(Clone, Copy, PartialEq)]
 pub enum PlotTarget {
     Sdo(u64),
+    /// A received PDO, by COB-ID.
     Pdo(u16),
+    /// The frames a cyclic PDO sent, by job id.
+    PdoJob(u64),
 }
 
 pub struct Main {
@@ -385,6 +412,11 @@ impl Main {
         let _ = self.s.send_nmt(0x01);
         let _ = self.s.sdo_transfer(Op::Read);
         let _ = self.s.add_sdo_job(Op::Read);
+        self.s.pdo.pattern = PdoPattern {
+            wave: Wave::Sine,
+            period_ms: 2000,
+            ..Default::default()
+        };
         let _ = self.s.add_pdo_job();
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
@@ -397,6 +429,16 @@ impl Main {
                 wait(1500).await;
                 let _ = Self::in_window(&this, cx, |_, window, _| shot(window, format!("{prefix}-{name}.png")));
             }
+            let _ = this.update(cx, |m, cx| {
+                let id = m.s.pdo_jobs[0].id;
+                m.open_plot(PlotTarget::PdoJob(id), cx)
+            });
+            wait(2500).await;
+            let _ = this.update(cx, |m, cx| {
+                if let Some((_, handle)) = m.plots.first() {
+                    let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-pdo-plot.png")));
+                }
+            });
             let _ = Self::in_window(&this, cx, |m, window, cx| {
                 m.s.disconnect();
                 m.s.conn.mode = Mode::Slave;
@@ -413,7 +455,7 @@ impl Main {
             let _ = this.update(cx, |m, cx| m.open_plot(PlotTarget::Pdo(0x181), cx));
             wait(1500).await;
             let _ = this.update(cx, |m, cx| {
-                if let Some((_, handle)) = m.plots.first() {
+                if let Some((_, handle)) = m.plots.last() {
                     let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-plot.png")));
                 }
             });
@@ -644,10 +686,28 @@ impl Main {
                 None => return,
             },
             PlotTarget::Pdo(cob) => format!("PDO 0x{cob:03X} {}", describe_cob_id(cob)),
+            PlotTarget::PdoJob(id) => match self.s.pdo_jobs.iter().find(|j| j.id == id) {
+                Some(j) => format!("Sent PDO 0x{:03X} {}", j.cob, describe_cob_id(j.cob)),
+                None => return,
+            },
         };
-        let pdo_len = match target {
-            PlotTarget::Pdo(cob) => self.s.pdos.get(&cob).map_or(0, |p| p.data.len()),
-            PlotTarget::Sdo(_) => 0,
+        // Bytes to plot first: the wave's field, else up to 4 bytes from byte 0
+        let whole = |len: usize| PlotField {
+            len: len.clamp(1, 4),
+            ..Default::default()
+        };
+        let field = match target {
+            PlotTarget::Pdo(cob) => whole(self.s.pdos.get(&cob).map_or(0, |p| p.data.len())),
+            PlotTarget::PdoJob(id) => match self.s.pdo_jobs.iter().find(|j| j.id == id) {
+                Some(j) if !matches!(j.pattern.wave, Wave::Fixed | Wave::Sequence) => PlotField {
+                    start: j.pattern.start,
+                    len: j.pattern.len,
+                    kind: j.pattern.kind,
+                    big_endian: j.pattern.big_endian,
+                },
+                j => whole(j.map_or(0, |j| j.data.len())),
+            },
+            PlotTarget::Sdo(_) => PlotField::default(),
         };
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -662,7 +722,7 @@ impl Main {
             ..Default::default()
         };
         let task = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| PlotView::new(main, target, pdo_len, window, cx))
+            cx.new(|cx| PlotView::new(main, target, field, window, cx))
         });
         cx.spawn(async move |this, cx| {
             if let Ok((handle, _)) = task.await {

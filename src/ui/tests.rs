@@ -1,13 +1,13 @@
 //! UI integration test: real clicks and typing in a headless window, checked against the session.
 use std::time::{Duration, Instant};
 
-use canopen_transceiver::session::Op;
+use canopen_transceiver::session::{Op, Wave};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
 };
 
-use super::{F, Main};
+use super::{F, Main, PlotTarget};
 
 fn field(f: F) -> (&'static str, usize) {
     ("field", f as usize)
@@ -40,7 +40,7 @@ fn type_into(handle: AnyWindowHandle, cx: &mut TestAppContext, f: F, text: &str)
     .unwrap();
 }
 
-fn click(handle: AnyWindowHandle, cx: &mut TestAppContext, id: &'static str) {
+fn click(handle: AnyWindowHandle, cx: &mut TestAppContext, id: impl Into<ElementId>) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(id, cx);
@@ -133,6 +133,31 @@ async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
         .iter()
         .any(|f| !f.rx && f.cob_id == 0x201 && f.data == [1, 2, 3])));
 
+    // A cyclic sequence typed into the pattern fields, then its plot
+    main.update(cx, |m, cx| {
+        m.s.pdo.pattern.wave = Wave::Sequence;
+        cx.notify()
+    });
+    type_into(handle, cx, F::PdoPeriod, "10");
+    type_into(handle, cx, F::PatPeriod, "40");
+    type_into(handle, cx, F::PatSteps, "0: 0=AA; 20: 2=0B");
+    click(handle, cx, "pdo-add");
+    assert!(wait(cx, &main, |m| m
+        .s
+        .pdo_jobs
+        .first()
+        .is_some_and(|j| j.history.len() >= 4)));
+    let id = cx.update(|cx| {
+        let j = &main.read(cx).s.pdo_jobs[0];
+        let sent: Vec<_> = j.history.iter().take(4).map(|(_, d)| d.clone()).collect();
+        assert_eq!(sent, [[0xAA, 2, 3], [0xAA, 2, 3], [0xAA, 2, 0x0B], [0xAA, 2, 0x0B]]);
+        assert_eq!(j.pattern.period_ms, 40);
+        j.id
+    });
+    click(handle, cx, ("pdo-job-plot", id));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(main.read(cx).plots.iter().any(|(t, _)| *t == PlotTarget::PdoJob(id))));
+
     // Disconnect stops everything
     click(handle, cx, "connect");
     cx.update(|cx| {
@@ -164,7 +189,8 @@ fn axis_ticks_and_ranges() {
 async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
     use canopen_transceiver::session::RxPdo;
 
-    use super::{PlotTarget, PlotView};
+    use super::PlotView;
+    use super::plot::PlotField;
     cx.update(gpui_kit::init);
     cx.update(super::init);
     let options = || WindowOptions {
@@ -195,7 +221,18 @@ async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
     let (handle, plot) = cx
         .update(|cx| {
             gpui_kit::open_window(options(), cx, move |window, cx| {
-                cx.new(|cx| PlotView::new(m, PlotTarget::Pdo(0x181), 4, window, cx))
+                cx.new(|cx| {
+                    PlotView::new(
+                        m,
+                        PlotTarget::Pdo(0x181),
+                        PlotField {
+                            len: 4,
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })
             })
         })
         .await
@@ -254,7 +291,6 @@ async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
 async fn plot_reopens_after_close(cx: &mut TestAppContext) {
     use canopen_transceiver::session::RxPdo;
 
-    use super::PlotTarget;
     cx.update(gpui_kit::init);
     cx.update(super::init);
     let (_, main) = cx

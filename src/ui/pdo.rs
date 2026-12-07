@@ -60,13 +60,43 @@ impl Main {
                     .on_click(Self::run(cx, |s, _| s.add_pdo_job())),
             );
 
+        // What cyclic sends do with the data: keep it, write a wave into one field, or run a sequence of edits
+        let pat = &s.pdo.pattern;
+        let wave = !matches!(pat.wave, Wave::Fixed | Wave::Sequence);
+        let pattern = h_flex()
+            .gap_3()
+            .items_end()
+            .child(labeled(
+                "Pattern",
+                picker(
+                    Button::new("wave").label(pat.wave.name()).outline(),
+                    Wave::ALL.iter().map(|w| (w.name().into(), *w)).collect(),
+                    Some(pat.wave),
+                    &view,
+                    |m, w, _, _| m.s.pdo.pattern.wave = w,
+                ),
+                cx,
+            ))
+            .when(wave, |d| {
+                d.child(field_pickers((pat.start, pat.len, pat.kind, pat.big_endian), &view, cx))
+                    .child(labeled("Min", self.input(F::PatMin).small().w(px(80.)), cx))
+                    .child(labeled("Max", self.input(F::PatMax).small().w(px(80.)), cx))
+                    .child(labeled("Period ms", self.input(F::PatPeriod).small().w(px(80.)), cx))
+            })
+            .when(pat.wave == Wave::Sequence, |d| {
+                d.child(labeled("Cycle ms", self.input(F::PatPeriod).small().w(px(80.)), cx))
+                    .child(labeled("Steps", self.input(F::PatSteps).small(), cx).flex_1())
+            });
+
         const JOB_COLS: &[Col] = &[
             ("On", 48.),
             ("COB-ID", 72.),
             ("Name", 96.),
             ("Period", 72.),
             ("Sent", 72.),
+            ("Pattern", 96.),
             ("Data", 0.),
+            ("", 60.),
             ("", 40.),
         ];
         let jobs = table(
@@ -88,7 +118,14 @@ impl Main {
                     text(describe_cob_id(j.cob)),
                     text(format!("{} ms", j.period_ms)),
                     text(j.count.to_string()),
-                    mono(hex(&j.data), cx),
+                    text(j.pattern.wave.name()),
+                    mono(hex(j.history.back().map_or(&j.data, |(_, d)| d)), cx),
+                    Button::new(("pdo-job-plot", id))
+                        .xsmall()
+                        .ghost()
+                        .label("Plot")
+                        .on_click(cx.listener(move |m, _, _, cx| m.open_plot(PlotTarget::PdoJob(id), cx)))
+                        .into_any_element(),
                     Button::new(("pdo-del", id))
                         .xsmall()
                         .ghost()
@@ -150,6 +187,7 @@ impl Main {
             .gap_3()
             .p_3()
             .child(form)
+            .child(pattern)
             .child(
                 card(
                     "Cyclic",
@@ -175,5 +213,13 @@ impl Main {
                 )
                 .flex_1(),
             )
+    }
+}
+
+impl FieldEditor for Main {
+    /// The field a wave pattern writes.
+    fn field_mut(&mut self) -> (&mut usize, &mut usize, &mut FieldKind, &mut bool) {
+        let p = &mut self.s.pdo.pattern;
+        (&mut p.start, &mut p.len, &mut p.kind, &mut p.big_endian)
     }
 }

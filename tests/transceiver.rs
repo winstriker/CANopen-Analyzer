@@ -7,7 +7,7 @@ use canopen_transceiver::bus::{CanBus, Frame};
 use canopen_transceiver::emulator::EmulatedNode;
 use canopen_transceiver::protocol::{DataType, nmt_frame};
 use canopen_transceiver::sdo::{SdoClient, SdoError, abort_frame};
-use canopen_transceiver::session::{Mode, Op, Session};
+use canopen_transceiver::session::{Mode, Op, PdoPattern, Session, Wave};
 
 const NODE: u8 = 5;
 
@@ -339,7 +339,7 @@ fn session_end_to_end() {
     pump(&mut s, |_| false, 0.3);
     assert_eq!(s.sdo_jobs.iter().map(|j| j.count).collect::<Vec<_>>(), counts);
 
-    // Two cyclic PDOs with different periods
+    // Two cyclic PDOs with different periods, the second a sawtooth in byte 1 (4 frames per tooth)
     s.pdo.cob = "0x203".into();
     s.pdo.data = "01".into();
     s.pdo.period_ms = 20;
@@ -347,10 +347,22 @@ fn session_end_to_end() {
     s.pdo.cob = "0x303".into();
     s.pdo.data = "02 03".into();
     s.pdo.period_ms = 40;
+    s.pdo.pattern = PdoPattern {
+        wave: Wave::Sawtooth,
+        start: 1,
+        min: "0".into(),
+        max: "40".into(),
+        period_ms: 160,
+        ..Default::default()
+    };
     s.add_pdo_job().unwrap();
     assert_eq!(s.pdo_jobs.len(), 2);
-    assert!(pump(&mut s, |s| s.pdo_jobs.iter().all(|j| j.count >= 3), 3.0));
+    assert!(pump(&mut s, |s| s.pdo_jobs.iter().all(|j| j.count >= 5), 3.0));
     assert!(s.pdo_jobs[0].count > s.pdo_jobs[1].count);
+    assert!(s.pdo_jobs[0].history.iter().all(|(_, d)| d == &[1]));
+    let sent: Vec<_> = s.pdo_jobs[1].history.iter().take(5).map(|(_, d)| d.clone()).collect();
+    assert_eq!(sent, [[2, 0], [2, 10], [2, 20], [2, 30], [2, 0]]);
+    assert!(s.trace.iter().any(|f| !f.rx && f.cob_id == 0x303 && f.data == [2, 20]));
     let id = s.pdo_jobs[0].id;
     s.remove_pdo_job(id);
     assert_eq!(s.pdo_jobs.iter().map(|j| j.cob).collect::<Vec<_>>(), [0x303]);
@@ -382,6 +394,7 @@ fn session_end_to_end() {
     other.load_json(&json).unwrap();
     assert_eq!(other.workspace(), s.workspace());
     assert_eq!(other.pdo_jobs[0].data, [2, 3]);
+    assert_eq!(other.pdo_jobs[0].pattern.wave, Wave::Sawtooth);
     s.load_json(&json).unwrap();
     assert!(!s.is_connected() && s.pdo_jobs.iter().all(|j| !j.active));
     assert_eq!(s.set_pdo_job(0, true), Err("Not connected".into()));

@@ -1,17 +1,17 @@
-//! Plot window: a cyclic SDO read or a byte range of a received PDO over time.
+//! Plot window: a cyclic SDO read, or a byte range of a received or sent PDO, over time.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use canopen_transceiver::protocol::*;
-use canopen_transceiver::session::pdo_points;
+use canopen_transceiver::session::{Session, pdo_points};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::widgets::{labeled, picker};
+use super::widgets::{FieldEditor, field_pickers};
 use super::{Main, PlotTarget, clock};
 
 pub struct PlotView {
@@ -42,11 +42,46 @@ enum Frozen {
     Pdo(VecDeque<(f64, Vec<u8>)>),
 }
 
+/// The PDO bytes a plot shows first.
+#[derive(Clone, Copy)]
+pub(super) struct PlotField {
+    pub start: usize,
+    pub len: usize,
+    pub kind: FieldKind,
+    pub big_endian: bool,
+}
+
+impl Default for PlotField {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            len: 1,
+            kind: FieldKind::Unsigned,
+            big_endian: false,
+        }
+    }
+}
+
+/// Frames of a received PDO or sent by a cyclic PDO; None for SDO plots or if it's gone.
+fn pdo_history(s: &Session, target: PlotTarget) -> Option<&VecDeque<(f64, Vec<u8>)>> {
+    match target {
+        PlotTarget::Pdo(cob) => s.pdos.get(&cob).map(|p| &p.history),
+        PlotTarget::PdoJob(id) => s.pdo_jobs.iter().find(|j| j.id == id).map(|j| &j.history),
+        PlotTarget::Sdo(_) => None,
+    }
+}
+
+impl FieldEditor for PlotView {
+    fn field_mut(&mut self) -> (&mut usize, &mut usize, &mut FieldKind, &mut bool) {
+        (&mut self.start, &mut self.len, &mut self.kind, &mut self.big_endian)
+    }
+}
+
 impl PlotView {
     pub(super) fn new(
         main: Entity<Main>,
         target: PlotTarget,
-        pdo_len: usize,
+        field: PlotField,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -60,10 +95,10 @@ impl PlotView {
         PlotView {
             main,
             target,
-            start: 0,
-            len: pdo_len.clamp(1, 4),
-            kind: FieldKind::Unsigned,
-            big_endian: false,
+            start: field.start,
+            len: field.len,
+            kind: field.kind,
+            big_endian: field.big_endian,
             frozen: None,
             y_min,
             y_max,
@@ -88,9 +123,7 @@ impl PlotView {
                             .map(|j| j.samples.clone())
                             .unwrap_or_default(),
                     ),
-                    PlotTarget::Pdo(cob) => {
-                        Frozen::Pdo(s.pdos.get(&cob).map(|p| p.history.clone()).unwrap_or_default())
-                    }
+                    t => Frozen::Pdo(pdo_history(s, t).cloned().unwrap_or_default()),
                 })
             }
         };
@@ -156,14 +189,16 @@ impl Render for PlotView {
                     }
                 }
             }
-            PlotTarget::Pdo(cob) => {
+            target => {
                 let history = match &self.frozen {
                     Some(Frozen::Pdo(h)) => Some(h),
-                    _ => s.pdos.get(&cob).map(|p| &p.history),
+                    _ => pdo_history(s, target),
                 };
-                let decoded = history.map_or(Ok(Default::default()), |h| {
-                    pdo_points(h, self.start, self.len, self.kind, self.big_endian)
-                });
+                let decoded = match (history, target) {
+                    (Some(h), _) => pdo_points(h, self.start, self.len, self.kind, self.big_endian),
+                    (None, PlotTarget::PdoJob(_)) => Err("This cyclic PDO was removed".into()),
+                    (None, _) => Ok(Default::default()),
+                };
                 match decoded {
                     Ok((points, text)) => {
                         info = text;
@@ -182,68 +217,11 @@ impl Render for PlotView {
         let theme = cx.theme();
         let controls = match self.target {
             PlotTarget::Sdo(_) => None,
-            PlotTarget::Pdo(_) => Some(
-                h_flex()
-                    .gap_3()
-                    .child(labeled(
-                        "Start byte",
-                        picker(
-                            Button::new("start").label(self.start.to_string()).outline(),
-                            (0..8).map(|i| (i.to_string().into(), i)).collect(),
-                            Some(self.start),
-                            &view,
-                            |p, v, _, _| {
-                                p.start = v;
-                                p.len = p.len.min(8 - v);
-                            },
-                        ),
-                        cx,
-                    ))
-                    .child(labeled(
-                        "Bytes",
-                        picker(
-                            Button::new("len").label(self.len.to_string()).outline(),
-                            (1..=8 - self.start).map(|i| (i.to_string().into(), i)).collect(),
-                            Some(self.len),
-                            &view,
-                            |p, v, _, _| p.len = v,
-                        ),
-                        cx,
-                    ))
-                    .child(labeled(
-                        "Order",
-                        picker(
-                            Button::new("order")
-                                .label(if self.big_endian { "Big-endian" } else { "Little-endian" })
-                                .outline(),
-                            vec![("Little-endian".into(), false), ("Big-endian".into(), true)],
-                            Some(self.big_endian),
-                            &view,
-                            |p, v, _, _| p.big_endian = v,
-                        ),
-                        cx,
-                    ))
-                    .child(labeled(
-                        "Type",
-                        picker(
-                            Button::new("kind").label(format!("{:?}", self.kind)).outline(),
-                            vec![
-                                ("Unsigned".into(), FieldKind::Unsigned),
-                                ("Signed".into(), FieldKind::Signed),
-                                ("Float".into(), FieldKind::Float),
-                            ],
-                            Some(self.kind),
-                            &view,
-                            |p, v, _, _| {
-                                p.kind = v;
-                                if v == FieldKind::Float && p.len != 4 && p.len != 8 {
-                                    p.len = 4.min(8 - p.start);
-                                }
-                            },
-                        ),
-                        cx,
-                    )),
-            ),
+            PlotTarget::Pdo(_) | PlotTarget::PdoJob(_) => Some(field_pickers(
+                (self.start, self.len, self.kind, self.big_endian),
+                &view,
+                cx,
+            )),
         };
         let target = self.target;
         let zoomed = self.zoom.is_some() || manual_y != (None, None);
@@ -312,6 +290,7 @@ impl Render for PlotView {
                                     match target {
                                         PlotTarget::Sdo(id) => m.s.clear_samples(id),
                                         PlotTarget::Pdo(cob) => m.s.clear_pdo_history(cob),
+                                        PlotTarget::PdoJob(id) => m.s.clear_pdo_job_history(id),
                                     }
                                     cx.notify()
                                 })

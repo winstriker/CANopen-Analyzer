@@ -318,8 +318,9 @@ pub fn decode_numeric(dtype: DataType, data: &[u8]) -> Option<f64> {
     (data.len() >= size).then(|| number(dtype, &data[..size]))
 }
 
-/// How to read a byte range of a PDO for plotting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How to read or write a byte range of a PDO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FieldKind {
     Unsigned,
     Signed,
@@ -351,6 +352,45 @@ pub fn decode_field(
         FieldKind::Signed => int_value(I64, &raw) as f64,
         FieldKind::Unsigned => int_value(U64, &raw) as f64,
     }))
+}
+
+/// Writes `v` into `len` bytes of `data` from byte `start` (the inverse of `decode_field`).
+/// Integers are rounded and clamped to what the field can hold.
+pub fn encode_field(
+    data: &mut [u8],
+    start: usize,
+    len: usize,
+    kind: FieldKind,
+    big_endian: bool,
+    v: f64,
+) -> Result<(), String> {
+    if kind == FieldKind::Float && len != 4 && len != 8 {
+        return Err("Float needs 4 or 8 bytes".into());
+    }
+    if len == 0 || len > 8 || start + len > data.len() {
+        return Err(format!(
+            "{len} byte(s) from byte {start} don't fit in {} data bytes",
+            data.len()
+        ));
+    }
+    let mut raw = match kind {
+        FieldKind::Float if len == 4 => (v as f32).to_le_bytes().to_vec(),
+        FieldKind::Float => v.to_le_bytes().to_vec(),
+        _ => {
+            let bits = len as u32 * 8;
+            let (lo, hi) = if kind == FieldKind::Signed {
+                (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+            } else {
+                (0, (1i128 << bits) - 1)
+            };
+            (v.round() as i128).clamp(lo, hi).to_le_bytes()[..len].to_vec()
+        }
+    };
+    if big_endian {
+        raw.reverse();
+    }
+    data[start..start + len].copy_from_slice(&raw);
+    Ok(())
 }
 
 /// Human readable name of a COB-ID in the predefined connection set.
@@ -467,5 +507,26 @@ mod tests {
         assert_eq!(f(7, 1, FieldKind::Signed, false), Some(63.0));
         assert_eq!(f(6, 4, FieldKind::Unsigned, false), None);
         assert!(decode_field(&data, 0, 2, FieldKind::Float, false).is_err());
+
+        let enc = |s, l, k, be, v| {
+            let mut d = [0u8; 8];
+            encode_field(&mut d, s, l, k, be, v).map(|()| d)
+        };
+        assert_eq!(enc(0, 2, FieldKind::Signed, false, -2.0).unwrap()[..2], [0xFE, 0xFF]);
+        assert_eq!(
+            enc(2, 2, FieldKind::Unsigned, true, 4660.4).unwrap()[2..4],
+            [0x12, 0x34]
+        ); // rounded
+        assert_eq!(enc(0, 1, FieldKind::Unsigned, false, 300.0).unwrap()[0], 255); // clamped
+        assert_eq!(enc(0, 1, FieldKind::Signed, false, -300.0).unwrap()[0], 0x80);
+        assert_eq!(enc(4, 4, FieldKind::Float, false, 1.0).unwrap()[4..], data[4..]);
+        assert!(enc(0, 2, FieldKind::Float, false, 1.0).is_err());
+        assert!(enc(6, 4, FieldKind::Unsigned, false, 1.0).is_err());
+        for (s, l, k, be, v) in [
+            (0, 3, FieldKind::Signed, true, -1234.0),
+            (0, 8, FieldKind::Float, false, 0.1),
+        ] {
+            assert_eq!(decode_field(&enc(s, l, k, be, v).unwrap(), s, l, k, be), Ok(Some(v)));
+        }
     }
 }

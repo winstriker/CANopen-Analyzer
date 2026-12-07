@@ -130,6 +130,8 @@ pub struct PdoForm {
     #[serde(rename = "data_hex")]
     pub data: String,
     pub period_ms: u64,
+    /// How cyclic sends from this form change the data.
+    pub pattern: PdoPattern,
 }
 
 impl Default for PdoForm {
@@ -139,7 +141,144 @@ impl Default for PdoForm {
             cob: "0x201".into(),
             data: "00 00 00 00 00 00 00 00".into(),
             period_ms: 100,
+            pattern: PdoPattern::default(),
         }
+    }
+}
+
+/// What a cyclic PDO sends each time: the data as is, a wave in one field, or a sequence of byte edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Wave {
+    #[default]
+    Fixed,
+    Square,
+    Sine,
+    Sawtooth,
+    Sequence,
+}
+
+impl Wave {
+    pub const ALL: [Wave; 5] = [Wave::Fixed, Wave::Square, Wave::Sine, Wave::Sawtooth, Wave::Sequence];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Wave::Fixed => "Fixed",
+            Wave::Square => "Square",
+            Wave::Sine => "Sine",
+            Wave::Sawtooth => "Sawtooth",
+            Wave::Sequence => "Sequence",
+        }
+    }
+}
+
+/// Pattern of a cyclic PDO, as typed in the form and saved with each job.
+/// Frame `n` of a job is generated for time `n * job period` into the pattern, starting from the job's data.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PdoPattern {
+    pub wave: Wave,
+    /// Waves write `len` bytes from byte `start`, read as `kind`.
+    pub start: usize,
+    pub len: usize,
+    pub kind: FieldKind,
+    pub big_endian: bool,
+    pub min: String,
+    pub max: String,
+    /// Wave period, or the length of one sequence cycle.
+    pub period_ms: u64,
+    /// Sequence: steps "<ms>: <byte>=<hex> ..." separated by ";". Each cycle starts from the job's data and
+    /// applies every step whose time has come, in time order. "0: 0=01; 500: 0=02 4=FFFF".
+    pub steps: String,
+}
+
+impl Default for PdoPattern {
+    fn default() -> Self {
+        Self {
+            wave: Wave::Fixed,
+            start: 0,
+            len: 1,
+            kind: FieldKind::Unsigned,
+            big_endian: false,
+            min: "0".into(),
+            max: "255".into(),
+            period_ms: 1000,
+            steps: String::new(),
+        }
+    }
+}
+
+/// Sequence steps: (time in the cycle, [(first byte, bytes)]), sorted by time.
+type Steps = Vec<(u64, Vec<(usize, Vec<u8>)>)>;
+
+fn parse_steps(text: &str) -> Result<Steps, String> {
+    let mut steps = Vec::new();
+    for step in text.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
+        let bad = || format!("Step {step:?}: write it as <ms>: <byte>=<hex> ...");
+        let (at, edits) = step.split_once(':').ok_or_else(bad)?;
+        let at = parse_int(at).ok().and_then(|v| u64::try_from(v).ok()).ok_or_else(bad)?;
+        let edits = (edits.split_whitespace())
+            .map(|e| {
+                let (byte, value) = e.split_once('=').ok_or_else(bad)?;
+                let byte = parse_int(byte).ok().filter(|b| (0..8).contains(b)).ok_or_else(bad)?;
+                let value = parse_hex_bytes(value).ok().filter(|v| !v.is_empty()).ok_or_else(bad)?;
+                Ok((byte as usize, value))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if edits.is_empty() {
+            return Err(bad());
+        }
+        steps.push((at, edits));
+    }
+    steps.sort_by_key(|(at, _)| *at); // stable: steps at the same time keep their order
+    Ok(steps)
+}
+
+impl PdoPattern {
+    /// The data to send `t_ms` into the pattern, built from `base`. Checks every setting, so a pattern
+    /// that works at 0 ms works at any time.
+    pub fn frame(&self, base: &[u8], t_ms: u64) -> Result<Vec<u8>, String> {
+        let mut data = base.to_vec();
+        let period = self.period_ms.max(1);
+        let t = t_ms % period;
+        match self.wave {
+            Wave::Fixed => {}
+            Wave::Sequence => {
+                for (at, edits) in parse_steps(&self.steps)? {
+                    if at >= period {
+                        return Err(format!("Step at {at} ms is past the {period} ms cycle"));
+                    }
+                    for (byte, value) in edits {
+                        let end = byte + value.len();
+                        if end > data.len() {
+                            return Err(format!(
+                                "Step at {at} ms writes byte {}, data has {} bytes",
+                                end - 1,
+                                data.len()
+                            ));
+                        }
+                        if at <= t {
+                            data[byte..end].copy_from_slice(&value);
+                        }
+                    }
+                }
+            }
+            wave => {
+                let num = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                let (Some(lo), Some(hi)) = (num(&self.min), num(&self.max)) else {
+                    return Err("Min and max must be numbers".into());
+                };
+                let phase = t as f64 / period as f64;
+                let v = match wave {
+                    Wave::Square if phase < 0.5 => hi,
+                    Wave::Square => lo,
+                    Wave::Sine => (lo + hi) / 2.0 + (hi - lo) / 2.0 * (std::f64::consts::TAU * phase).sin(),
+                    _ => lo + (hi - lo) * phase,
+                };
+                encode_field(&mut data, self.start, self.len, self.kind, self.big_endian, v)?;
+            }
+        }
+        Ok(data)
     }
 }
 
@@ -185,6 +324,8 @@ pub struct PdoJobFile {
     pub data_hex: String,
     #[serde(default = "default_period")]
     pub period_ms: u64,
+    #[serde(default)]
+    pub pattern: PdoPattern,
 }
 
 fn default_period() -> u64 {
@@ -251,10 +392,14 @@ impl SdoJob {
 pub struct PdoJob {
     pub id: u64,
     pub cob: u16,
+    /// Data before the pattern is applied.
     pub data: Vec<u8>,
     pub period_ms: u64,
+    pub pattern: PdoPattern,
     pub active: bool,
     pub count: u64,
+    /// (Unix time, data) of the frames sent, for the plot, oldest first, at most `PLOT_HISTORY`.
+    pub history: VecDeque<(f64, Vec<u8>)>,
     next: Instant,
 }
 
@@ -737,24 +882,34 @@ impl Session {
         self.send(cob, &data)
     }
 
-    /// Adds a cyclic PDO from the form, active if connected.
+    /// Adds a cyclic PDO from the form (data and pattern), active if connected.
     pub fn add_pdo_job(&mut self) -> Result<(), String> {
         let (cob, data) = self.pdo_frame()?;
-        self.push_pdo_job(cob, data, self.pdo.period_ms);
-        Ok(())
+        self.push_pdo_job(cob, data, self.pdo.period_ms, self.pdo.pattern.clone())
     }
 
-    fn push_pdo_job(&mut self, cob: u16, data: Vec<u8>, period_ms: u64) {
+    fn push_pdo_job(&mut self, cob: u16, data: Vec<u8>, period_ms: u64, pattern: PdoPattern) -> Result<(), String> {
+        pattern.frame(&data, 0)?;
         let (id, period_ms, next) = self.new_job(period_ms);
         self.pdo_jobs.push(PdoJob {
             id,
             cob,
             data,
             period_ms,
+            pattern,
             active: self.is_connected(),
             count: 0,
+            history: VecDeque::new(),
             next,
         });
+        Ok(())
+    }
+
+    /// Clears the plot history of a cyclic PDO.
+    pub fn clear_pdo_job_history(&mut self, id: u64) {
+        if let Some(j) = self.pdo_jobs.iter_mut().find(|j| j.id == id) {
+            j.history.clear();
+        }
     }
 
     /// Starts or stops a cyclic PDO; `id` 0 = every job.
@@ -885,8 +1040,16 @@ impl Session {
         for j in self.pdo_jobs.iter_mut().filter(|j| j.active) {
             if due(&mut j.next, j.period_ms) {
                 changed = true;
-                match bus.send(j.cob, &j.data, false) {
-                    Ok(()) => j.count += 1,
+                let sent = (j.pattern.frame(&j.data, j.count * j.period_ms))
+                    .and_then(|data| bus.send(j.cob, &data, false).map(|()| data));
+                match sent {
+                    Ok(data) => {
+                        j.count += 1;
+                        j.history.push_back((crate::bus::now(), data));
+                        if j.history.len() > PLOT_HISTORY {
+                            j.history.pop_front();
+                        }
+                    }
                     Err(e) => {
                         j.active = false;
                         self.messages.push(format!("PDO 0x{:03X} stopped: {e}", j.cob));
@@ -1033,6 +1196,7 @@ impl Session {
                     cob: j.cob,
                     data_hex: plain_hex(&j.data),
                     period_ms: j.period_ms,
+                    pattern: j.pattern.clone(),
                 })
                 .collect(),
             nmt: self.nmt.clone(),
@@ -1065,7 +1229,7 @@ impl Session {
             if j.cob > 0x7FF {
                 return Err(format!("Invalid COB-ID 0x{:X}", j.cob));
             }
-            self.push_pdo_job(j.cob, parse_hex_bytes(&j.data_hex)?, j.period_ms);
+            self.push_pdo_job(j.cob, parse_hex_bytes(&j.data_hex)?, j.period_ms, j.pattern)?;
         }
         Ok(())
     }
@@ -1176,5 +1340,78 @@ mod tests {
         s.clear_pdo_history(0x181);
         s.clear_pdo_history(0x182); // unknown: ignored
         assert!(s.pdos[&0x181].history.is_empty() && s.pdos[&0x181].count == 1);
+    }
+
+    #[test]
+    fn pdo_patterns() {
+        let base = [0xAA, 0, 0, 0];
+        let p = |wave, len, kind| PdoPattern {
+            wave,
+            start: 1,
+            len,
+            kind,
+            min: "-100".into(),
+            max: "100".into(),
+            period_ms: 1000,
+            ..Default::default()
+        };
+        let at = |p: &PdoPattern, t| p.frame(&base, t).unwrap();
+        assert_eq!(at(&p(Wave::Fixed, 1, FieldKind::Signed), 300), base);
+        let square = p(Wave::Square, 1, FieldKind::Signed);
+        assert_eq!(
+            [at(&square, 0)[1], at(&square, 499)[1], at(&square, 500)[1]],
+            [100, 100, 0x9C]
+        );
+        assert_eq!(at(&square, 1000), at(&square, 0)); // repeats
+        let sine = p(Wave::Sine, 2, FieldKind::Signed);
+        let v = |t| {
+            decode_field(&at(&sine, t), 1, 2, FieldKind::Signed, false)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!([v(0), v(250), v(500), v(750)], [0.0, 100.0, 0.0, -100.0]);
+        let saw = p(Wave::Sawtooth, 4, FieldKind::Float);
+        assert!(saw.frame(&base, 0).is_err()); // 4 bytes from byte 1 don't fit in 4
+        let saw = PdoPattern { start: 0, ..saw };
+        let v = |t| {
+            decode_field(&at(&saw, t), 0, 4, FieldKind::Float, false)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!([v(0), v(500), v(750), v(1000)], [-100.0, 0.0, 50.0, -100.0]);
+        assert!(PdoPattern { max: "x".into(), ..saw }.frame(&base, 0).is_err());
+
+        // Sequence: each cycle starts from the base data and applies the steps due so far
+        let seq = |steps: &str| PdoPattern {
+            wave: Wave::Sequence,
+            period_ms: 1000,
+            steps: steps.into(),
+            ..Default::default()
+        };
+        let s = seq("500: 0=02 2=BEEF; 0: 1=01;\n 0: 1=11");
+        assert_eq!(at(&s, 0), [0xAA, 0x11, 0, 0]);
+        assert_eq!(at(&s, 700), [0x02, 0x11, 0xBE, 0xEF]);
+        assert_eq!(at(&s, 1200), [0xAA, 0x11, 0, 0]);
+        assert_eq!(at(&seq(""), 0), base);
+        for bad in [
+            "500 0=01",
+            "0: 8=01",
+            "0: 0=1",
+            "0:",
+            "0: 3=0102",
+            "1000: 0=01",
+            "-1: 0=01",
+        ] {
+            assert!(seq(bad).frame(&base, 0).is_err(), "{bad}");
+        }
+
+        // Jobs check the pattern when added
+        let mut s = Session::new();
+        s.pdo.data = "00".into();
+        s.pdo.pattern = seq("0: 1=01");
+        assert!(s.add_pdo_job().is_err() && s.pdo_jobs.is_empty());
+        s.pdo.pattern = seq("0: 0=01");
+        s.add_pdo_job().unwrap();
+        s.clear_pdo_job_history(s.pdo_jobs[0].id);
     }
 }
