@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Bitrates the slcan / pcan drivers support, in bit/s.
 pub const BITRATES: [u32; 9] = [
     10_000, 20_000, 50_000, 100_000, 125_000, 250_000, 500_000, 800_000, 1_000_000,
 ];
 
+/// Interface names `CanBus::open` accepts on this OS.
 pub fn interfaces() -> Vec<&'static str> {
     let mut list = vec!["virtual", "udp_multicast", "pcan", "slcan"];
     if cfg!(target_os = "linux") {
@@ -20,6 +22,7 @@ pub fn interfaces() -> Vec<&'static str> {
     list
 }
 
+/// Usual channel name for an interface, "" if unknown.
 pub fn default_channel(iface: &str) -> &'static str {
     match iface {
         "virtual" => "local",
@@ -38,15 +41,21 @@ pub fn has_bitrate(iface: &str) -> bool {
     matches!(iface, "pcan" | "slcan")
 }
 
+/// A standard 11-bit CAN frame, received or sent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
-    pub ts: f64, // seconds since the Unix epoch
+    /// Seconds since the Unix epoch.
+    pub ts: f64,
     pub cob_id: u16,
+    /// Empty for remote frames.
     pub data: Vec<u8>,
-    pub rx: bool, // false = sent by us
+    /// False = sent by us.
+    pub rx: bool,
+    /// Remote transmission request.
     pub rtr: bool,
 }
 
+/// Seconds since the Unix epoch, the timestamp of `Frame`.
 pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -63,9 +72,11 @@ trait Driver: Send + Sync {
     fn recv(&self, timeout: Duration) -> io::Result<Option<Raw>>;
 }
 
+/// An open bus. Dropping it stops the reader thread and closes the driver.
 pub struct CanBus {
     driver: Arc<dyn Driver>,
     subscribers: Arc<Mutex<Vec<Sender<Frame>>>>,
+    errors: Arc<ErrorLatch>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
@@ -74,7 +85,29 @@ fn dispatch(subscribers: &Mutex<Vec<Sender<Frame>>>, frame: Frame) {
     subscribers.lock().unwrap().retain(|tx| tx.send(frame.clone()).is_ok());
 }
 
+/// A failing adapter errors every 100 ms: report it again only after this long without errors.
+const ERROR_QUIET: Duration = Duration::from_secs(5);
+
+/// Background errors (reader thread, emulated node), reported once per burst.
+#[derive(Default)]
+struct ErrorLatch(Mutex<(Option<String>, Option<Instant>)>); // (to report, last error)
+
+impl ErrorLatch {
+    fn record(&self, msg: String, now: Instant) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.1.is_none_or(|last| now.duration_since(last) >= ERROR_QUIET) {
+            s.0 = Some(msg);
+        }
+        s.1 = Some(now);
+    }
+
+    fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0.take()
+    }
+}
+
 impl CanBus {
+    /// Opens `iface` ("virtual", "udp_multicast", "slcan", "pcan", "socketcan") and starts reading.
     pub fn open(iface: &str, channel: &str, bitrate: u32) -> Result<Arc<Self>, String> {
         let driver: Arc<dyn Driver> = match iface {
             "virtual" => Arc::new(Virtual::open(channel)),
@@ -85,10 +118,16 @@ impl CanBus {
             "socketcan" => Arc::new(SocketCan::open(channel).map_err(|e| e.to_string())?),
             _ => return Err(format!("Unsupported interface {iface:?}")),
         };
+        Ok(Self::start(driver))
+    }
+
+    fn start(driver: Arc<dyn Driver>) -> Arc<Self> {
         let subscribers: Arc<Mutex<Vec<Sender<Frame>>>> = Arc::default();
+        let errors: Arc<ErrorLatch> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let reader = {
             let (driver, subscribers, stop) = (driver.clone(), subscribers.clone(), stop.clone());
+            let errors = errors.clone();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match driver.recv(Duration::from_millis(50)) {
@@ -104,17 +143,31 @@ impl CanBus {
                         ),
                         Ok(None) => {}
                         // e.g. adapter unplugged: keep the thread alive without spinning
-                        Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                        Err(e) => {
+                            errors.record(e.to_string(), Instant::now());
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
                     }
                 }
             })
         };
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             driver,
             subscribers,
+            errors,
             stop,
             reader: Some(reader),
-        }))
+        })
+    }
+
+    /// First background error after a quiet period (5 s), once; None otherwise.
+    pub fn take_error(&self) -> Option<String> {
+        self.errors.take()
+    }
+
+    /// Records an error of a background user of the bus (the emulated node) for `take_error`.
+    pub(crate) fn report_error(&self, msg: String) {
+        self.errors.record(msg, Instant::now());
     }
 
     /// Every frame received or sent from now on. Dropping the receiver unsubscribes.
@@ -124,6 +177,7 @@ impl CanBus {
         rx
     }
 
+    /// Sends a frame and dispatches it to subscribers with `rx: false`.
     pub fn send(&self, cob_id: u16, data: &[u8], rtr: bool) -> Result<(), String> {
         if cob_id > 0x7FF {
             return Err("COB-ID must be in range 0x000..0x7FF".into());
@@ -565,6 +619,38 @@ mod tests {
         assert_eq!(pcan_channel("PCAN_LANBUS2"), Some(0x802));
         assert_eq!(pcan_channel("0x51"), Some(0x51));
         assert_eq!(pcan_channel("PCAN_USBBUS0"), None);
+    }
+
+    struct Broken;
+
+    impl Driver for Broken {
+        fn send(&self, _: &Raw) -> io::Result<()> {
+            Err(io::Error::other("unplugged"))
+        }
+        fn recv(&self, _: Duration) -> io::Result<Option<Raw>> {
+            Err(io::Error::other("unplugged"))
+        }
+    }
+
+    #[test]
+    fn reader_errors_reported_once_per_burst() {
+        let bus = CanBus::start(Arc::new(Broken));
+        std::thread::sleep(Duration::from_millis(350)); // ~4 failed reads
+        assert_eq!(bus.take_error().as_deref(), Some("unplugged"));
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(bus.take_error(), None); // still the same burst
+        assert!(bus.send(0x100, &[], false).is_err()); // send errors go to the caller, not the latch
+        assert_eq!(bus.take_error(), None);
+
+        let latch = ErrorLatch::default();
+        let t0 = Instant::now();
+        latch.record("a".into(), t0);
+        latch.record("b".into(), t0 + Duration::from_secs(1));
+        assert_eq!(latch.take().as_deref(), Some("a"));
+        latch.record("c".into(), t0 + Duration::from_secs(5)); // only 4 s quiet
+        assert_eq!(latch.take(), None);
+        latch.record("d".into(), t0 + Duration::from_secs(11));
+        assert_eq!(latch.take().as_deref(), Some("d"));
     }
 
     #[test]

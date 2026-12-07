@@ -2,16 +2,26 @@
 
 use serde::{Deserialize, Serialize};
 
+/// NMT module control (master -> all).
 pub const NMT: u16 = 0x000;
+/// SYNC object.
 pub const SYNC: u16 = 0x080;
+/// Emergency base, + node-ID (same base as SYNC: node-ID 0 is SYNC).
 pub const EMCY: u16 = 0x080; // + node id
+/// TIME stamp object.
 pub const TIME: u16 = 0x100;
+/// TPDO1..4 base COB-IDs, + node-ID.
 pub const TPDO_BASE: [u16; 4] = [0x180, 0x280, 0x380, 0x480];
+/// RPDO1..4 base COB-IDs, + node-ID.
 pub const RPDO_BASE: [u16; 4] = [0x200, 0x300, 0x400, 0x500];
+/// SDO responses (server -> client) base, + node-ID.
 pub const SDO_TX: u16 = 0x580; // server -> client
+/// SDO requests (client -> server) base, + node-ID.
 pub const SDO_RX: u16 = 0x600; // client -> server
+/// NMT error control (heartbeat, boot-up) base, + node-ID.
 pub const HEARTBEAT: u16 = 0x700;
 
+/// NMT command names and specifiers, in menu order.
 pub const NMT_COMMANDS: [(&str, u8); 5] = [
     ("Start", 0x01),
     ("Stop", 0x02),
@@ -20,6 +30,7 @@ pub const NMT_COMMANDS: [(&str, u8); 5] = [
     ("Reset comm", 0x82),
 ];
 
+/// Name of a heartbeat NMT state, hex for unknown values.
 pub fn nmt_state_name(state: u8) -> String {
     match state {
         0x00 => "Boot-up".into(),
@@ -30,6 +41,7 @@ pub fn nmt_state_name(state: u8) -> String {
     }
 }
 
+/// Meaning of an SDO abort code (CiA 301 table).
 pub fn abort_text(code: u32) -> &'static str {
     match code {
         0x0503_0000 => "Toggle bit not alternated",
@@ -99,8 +111,10 @@ pub enum DataType {
 use DataType::*;
 
 impl DataType {
+    /// Every type, in menu order.
     pub const ALL: [DataType; 12] = [U8, U16, U32, U64, I8, I16, I32, I64, F32, F64, Str, Hex];
 
+    /// CiA 301 name, e.g. "UNSIGNED16".
     pub fn name(self) -> &'static str {
         match self {
             U8 => "UNSIGNED8",
@@ -134,6 +148,7 @@ impl DataType {
     }
 }
 
+/// Bytes as "01 AB".
 pub fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
 }
@@ -182,6 +197,7 @@ pub fn parse_int(text: &str) -> Result<i128, String> {
     Ok(if neg { -v } else { v })
 }
 
+/// User text -> little-endian bytes for `dtype`, range-checked. Strings must be Latin-1.
 pub fn encode_value(dtype: DataType, text: &str) -> Result<Vec<u8>, String> {
     match dtype {
         Str => text
@@ -265,6 +281,7 @@ fn number(dtype: DataType, raw: &[u8]) -> f64 {
     }
 }
 
+/// Bytes -> display text; unsigned values also show hex ("4660 (0x1234)").
 pub fn decode_value(dtype: DataType, data: &[u8]) -> Result<String, String> {
     let Some(size) = dtype.size() else {
         return Ok(match dtype {
@@ -301,6 +318,7 @@ pub fn decode_numeric(dtype: DataType, data: &[u8]) -> Option<f64> {
     (data.len() >= size).then(|| number(dtype, &data[..size]))
 }
 
+/// How to read a byte range of a PDO for plotting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
     Unsigned,
@@ -363,6 +381,7 @@ pub fn describe_cob_id(cob_id: u16) -> String {
     name.map_or("?".into(), |n| format!("{n} ({node})"))
 }
 
+/// True for TPDO1..4 / RPDO1..4 COB-IDs of nodes 1..127.
 pub fn is_pdo(cob_id: u16) -> bool {
     let func = cob_id & 0x780;
     (TPDO_BASE.contains(&func) || RPDO_BASE.contains(&func)) && cob_id & 0x7F != 0
@@ -377,6 +396,7 @@ pub fn is_error_frame(cob_id: u16, data: &[u8]) -> bool {
     }
 }
 
+/// (COB-ID, data) of an NMT command; node 0 = all nodes.
 pub fn nmt_frame(command: u8, node_id: u8) -> (u16, [u8; 2]) {
     (NMT, [command, node_id & 0x7F])
 }

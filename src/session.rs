@@ -13,10 +13,14 @@ use crate::emulator::{EmulatedNode, Od};
 use crate::protocol::*;
 use crate::sdo::{SdoClient, SdoError};
 
+/// Frames kept in the trace (oldest dropped).
 pub const TRACE_LIMIT: usize = 5000;
+/// SDO log rows kept.
 pub const LOG_LIMIT: usize = 500;
+/// Samples kept per plotted SDO job or received PDO.
 pub const PLOT_HISTORY: usize = 2000;
 
+/// Quick picks for the SDO form: (label, index, sub-index, type).
 pub const COMMON_OBJECTS: [(&str, u16, u8, DataType); 12] = [
     ("Device type", 0x1000, 0, DataType::U32),
     ("Error register", 0x1001, 0, DataType::U8),
@@ -46,6 +50,7 @@ pub const PDO_PRESETS: [(&str, u16); 8] = [
 
 // ---------------------------------------------------------------- workspace file (same JSON as the Python version)
 
+/// Master: SDO client + optional emulator. Slave: the app is an emulated node itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
@@ -53,6 +58,7 @@ pub enum Mode {
     Slave,
 }
 
+/// SDO direction: read = upload, write = download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -60,6 +66,7 @@ pub enum Op {
     Write,
 }
 
+/// Connection settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
@@ -86,6 +93,7 @@ impl Default for Connection {
     }
 }
 
+/// SDO form; index and sub-index are kept as typed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SdoForm {
@@ -113,6 +121,7 @@ impl Default for SdoForm {
     }
 }
 
+/// PDO form; COB-ID and data are kept as typed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PdoForm {
@@ -134,6 +143,7 @@ impl Default for PdoForm {
     }
 }
 
+/// NMT / SYNC form.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NmtForm {
@@ -153,6 +163,7 @@ impl Default for NmtForm {
     }
 }
 
+/// A cyclic SDO job as saved in the workspace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SdoJobFile {
     pub op: Op,
@@ -166,6 +177,7 @@ pub struct SdoJobFile {
     pub period_ms: u64,
 }
 
+/// A cyclic PDO as saved in the workspace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PdoJobFile {
     pub cob: u16,
@@ -179,6 +191,7 @@ fn default_period() -> u64 {
     1000
 }
 
+/// The `.canworkspace` file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspace {
@@ -204,6 +217,7 @@ fn plain_hex(data: &[u8]) -> String {
 
 // ---------------------------------------------------------------- runtime state
 
+/// A cyclic SDO read or write.
 pub struct SdoJob {
     pub id: u64,
     pub op: Op,
@@ -214,21 +228,26 @@ pub struct SdoJob {
     pub payload: Vec<u8>,
     pub period_ms: u64,
     pub active: bool,
+    /// Finished transfers.
     pub count: u64,
+    /// Unix time of the last result, None before the first.
     pub updated: Option<f64>,
     pub result: String,
     pub ok: bool,
-    pub samples: VecDeque<(f64, f64)>, // (timestamp, value) for the plot
-    busy: bool,                        // queued or in flight: due ticks are skipped until it completes
+    /// (Unix time, value) for the plot, oldest first, at most `PLOT_HISTORY`.
+    pub samples: VecDeque<(f64, f64)>,
+    busy: bool, // queued or in flight: due ticks are skipped until it completes
     next: Instant,
 }
 
 impl SdoJob {
+    /// Numeric reads can be plotted.
     pub fn plottable(&self) -> bool {
         self.op == Op::Read && self.dtype.size().is_some()
     }
 }
 
+/// A cyclic PDO send.
 pub struct PdoJob {
     pub id: u64,
     pub cob: u16,
@@ -239,21 +258,30 @@ pub struct PdoJob {
     next: Instant,
 }
 
+/// Last received frame of one PDO COB-ID.
 pub struct RxPdo {
     pub data: Vec<u8>,
     pub count: u64,
+    /// Time since the previous frame, None after the first.
     pub period_ms: Option<f64>,
+    /// Unix time of the last frame.
     pub last: f64,
-    pub history: VecDeque<(f64, Vec<u8>)>, // for the plot
+    /// (Unix time, data) for the plot, oldest first, at most `PLOT_HISTORY`.
+    pub history: VecDeque<(f64, Vec<u8>)>,
 }
 
+/// What heartbeats and EMCYs told us about a node.
 #[derive(Default)]
 pub struct NodeInfo {
+    /// NMT state from the last heartbeat (see `nmt_state_name`).
     pub state: Option<u8>,
+    /// Unix time of the last heartbeat.
     pub heartbeat: Option<f64>,
-    pub emcy: Option<(f64, u16, u8)>, // time, error code, error register
+    /// Last EMCY: (Unix time, error code, error register).
+    pub emcy: Option<(f64, u16, u8)>,
 }
 
+/// One finished one-shot SDO transfer.
 pub struct LogEntry {
     pub ts: f64,
     pub node: u8,
@@ -294,6 +322,15 @@ struct Link {
     emulator: Option<EmulatedNode>,
 }
 
+impl Drop for Link {
+    /// Stops the in-flight SDO transfer; the worker then exits without blocking us.
+    fn drop(&mut self) {
+        if let Some(sdo) = &self.sdo {
+            sdo.cancel();
+        }
+    }
+}
+
 fn transfer(sdo: &SdoClient, r: &Request) -> (bool, String, Option<Vec<u8>>) {
     let result = match r.op {
         Op::Read => sdo.upload(r.node, r.index, r.sub).map(|raw| {
@@ -311,11 +348,24 @@ fn transfer(sdo: &SdoClient, r: &Request) -> (bool, String, Option<Vec<u8>>) {
     }
 }
 
+/// Trace filter tokens, uppercased, each with its value as a hex COB-ID if it parses as one.
+fn filter_tokens(filter: &str) -> Vec<(String, Option<u16>)> {
+    (filter.to_uppercase().split_whitespace())
+        .map(|t| (t.to_string(), u16::from_str_radix(t.trim_start_matches("0X"), 16).ok()))
+        .collect()
+}
+
+fn cob_matches(tokens: &[(String, Option<u16>)], cob_id: u16) -> bool {
+    let name = describe_cob_id(cob_id).to_uppercase();
+    (tokens.iter()).any(|(t, cob)| *cob == Some(cob_id) || name.contains(t.as_str()))
+}
+
 /// Decoded value of an OD entry, raw hex if it doesn't decode.
 pub fn od_text(dtype: DataType, raw: &[u8]) -> String {
     decode_value(dtype, raw).unwrap_or_else(|_| hex(raw))
 }
 
+/// Forms, jobs, received data and the open connection.
 #[derive(Default)]
 pub struct Session {
     pub conn: Connection,
@@ -324,18 +374,26 @@ pub struct Session {
     pub nmt: NmtForm,
     pub trace_filter: String,
     pub trace_paused: bool,
-    pub pdo_preset: Option<usize>, // index into PDO_PRESETS, None = custom COB-ID
+    /// Index into `PDO_PRESETS`, None = custom COB-ID.
+    pub pdo_preset: Option<usize>,
     pub sdo_jobs: Vec<SdoJob>,
     pub pdo_jobs: Vec<PdoJob>,
-    pub sdo_log: VecDeque<LogEntry>, // newest first
+    /// Newest first, at most `LOG_LIMIT`.
+    pub sdo_log: VecDeque<LogEntry>,
+    /// Oldest first, at most `TRACE_LIMIT`.
     pub trace: VecDeque<Frame>,
+    /// Received PDOs by COB-ID.
     pub pdos: BTreeMap<u16, RxPdo>,
+    /// Nodes seen on the bus, by node-ID.
     pub nodes: BTreeMap<u8, NodeInfo>,
     pub rx_count: u64,
     pub tx_count: u64,
+    /// A one-shot SDO transfer from the form is queued or running.
     pub sdo_busy: bool,
     pub sync_on: bool,
+    /// Selected (index, sub-index) in our dictionary (slave mode).
     pub od_selected: Option<(u16, u8)>,
+    /// Value text of the selected entry, as edited.
     pub od_value: String,
     /// Problems found while polling (a cyclic send failed...), for the UI to show and clear.
     pub messages: Vec<String>,
@@ -345,8 +403,10 @@ pub struct Session {
 }
 
 const NOT_CONNECTED: &str = "Not connected";
+const SDO_WORKER_STOPPED: &str = "SDO worker stopped, reconnect";
 
 impl Session {
+    /// Defaults, with the RPDO1 preset selected.
     pub fn new() -> Self {
         let mut s = Self {
             pdo_preset: Some(0),
@@ -356,24 +416,29 @@ impl Session {
         s
     }
 
+    /// A bus is open.
     pub fn is_connected(&self) -> bool {
         self.link.is_some()
     }
 
+    /// Slave mode is selected (connected or not).
     pub fn is_slave(&self) -> bool {
         self.conn.mode == Mode::Slave
     }
 
+    /// Our own node, while connected in slave mode.
     pub fn slave(&self) -> Option<&EmulatedNode> {
         self.link.as_ref()?.slave.as_ref()
     }
 
+    /// The emulated node next to the master, if enabled and connected.
     pub fn emulator(&self) -> Option<&EmulatedNode> {
         self.link.as_ref()?.emulator.as_ref()
     }
 
     // ------------------------------------------------------------ connection
 
+    /// Opens the bus from `conn` and starts the SDO worker / emulated nodes. No-op if connected.
     pub fn connect(&mut self) -> Result<(), String> {
         if self.link.is_some() {
             return Ok(());
@@ -403,6 +468,9 @@ impl Session {
             // One worker runs every SDO transfer in order (the SDO channel is serial anyway).
             std::thread::spawn(move || {
                 for req in queue {
+                    if worker_sdo.is_cancelled() {
+                        break;
+                    }
                     let (ok, text, raw) = transfer(&worker_sdo, &req);
                     if results_tx
                         .send(Done {
@@ -430,6 +498,7 @@ impl Session {
         Ok(())
     }
 
+    /// Stops cyclic jobs, cancels any SDO transfer in flight and closes the bus.
     pub fn disconnect(&mut self) {
         for j in &mut self.sdo_jobs {
             j.active = false;
@@ -451,6 +520,7 @@ impl Session {
             .ok_or_else(|| NOT_CONNECTED.to_string())
     }
 
+    /// Sends one frame.
     pub fn send(&self, cob: u16, data: &[u8]) -> Result<(), String> {
         self.bus()?
             .send(cob, data, false)
@@ -459,6 +529,7 @@ impl Session {
 
     // ------------------------------------------------------------ SDO
 
+    /// Sets the form timeout and applies it to the running client.
     pub fn set_sdo_timeout(&mut self, ms: u64) {
         self.sdo.timeout_ms = ms;
         if let Some(sdo) = self.link.as_ref().and_then(|l| l.sdo.as_ref()) {
@@ -466,6 +537,7 @@ impl Session {
         }
     }
 
+    /// Fills the form with `COMMON_OBJECTS[i]`.
     pub fn pick_common(&mut self, i: usize) {
         let (_, index, sub, dtype) = COMMON_OBJECTS[i];
         self.sdo.index = format!("0x{index:04X}");
@@ -511,11 +583,12 @@ impl Session {
             .and_then(|l| l.requests.clone())
             .ok_or(NOT_CONNECTED)?;
         let req = self.sdo_request(op)?;
+        requests.send(req).map_err(|_| SDO_WORKER_STOPPED)?;
         self.sdo_busy = true;
-        let _ = requests.send(req);
         Ok(())
     }
 
+    /// Adds a cyclic job from the form, active if connected.
     pub fn add_sdo_job(&mut self, op: Op) -> Result<(), String> {
         let r = self.sdo_request(op)?;
         self.push_sdo_job(op, r.node, r.index, r.sub, r.dtype, r.payload, self.sdo.period_ms);
@@ -555,6 +628,7 @@ impl Session {
         });
     }
 
+    /// Starts or stops a job; `id` 0 = every job.
     pub fn set_sdo_job(&mut self, id: u64, on: bool) -> Result<(), String> {
         if on && !self.is_connected() {
             return Err(NOT_CONNECTED.into());
@@ -566,10 +640,12 @@ impl Session {
         Ok(())
     }
 
+    /// Removes a job; a transfer in flight for it is discarded.
     pub fn remove_sdo_job(&mut self, id: u64) {
         self.sdo_jobs.retain(|j| j.id != id);
     }
 
+    /// Clears a job's plot samples.
     pub fn clear_samples(&mut self, id: u64) {
         if let Some(j) = self.sdo_jobs.iter_mut().find(|j| j.id == id) {
             j.samples.clear();
@@ -599,11 +675,13 @@ impl Session {
         }
     }
 
+    /// Sends the PDO form once.
     pub fn send_pdo(&mut self) -> Result<(), String> {
         let (cob, data) = self.pdo_frame()?;
         self.send(cob, &data)
     }
 
+    /// Adds a cyclic PDO from the form, active if connected.
     pub fn add_pdo_job(&mut self) -> Result<(), String> {
         let (cob, data) = self.pdo_frame()?;
         self.push_pdo_job(cob, data, self.pdo.period_ms);
@@ -636,25 +714,30 @@ impl Session {
         Ok(())
     }
 
+    /// Removes a cyclic PDO.
     pub fn remove_pdo_job(&mut self, id: u64) {
         self.pdo_jobs.retain(|j| j.id != id);
     }
 
+    /// Forgets received PDOs.
     pub fn clear_pdos(&mut self) {
         self.pdos.clear();
     }
 
     // ------------------------------------------------------------ NMT / SYNC
 
+    /// Sends an NMT command to the form node, or to all.
     pub fn send_nmt(&mut self, cmd: u8) -> Result<(), String> {
         let (cob, data) = nmt_frame(cmd, if self.nmt.all { 0 } else { self.nmt.node });
         self.send(cob, &data)
     }
 
+    /// Sends one SYNC.
     pub fn send_sync(&self) -> Result<(), String> {
         self.send(SYNC, &[])
     }
 
+    /// Starts or stops cyclic SYNC with the form period.
     pub fn set_sync(&mut self, on: bool) -> Result<(), String> {
         if on && !self.is_connected() {
             return Err(NOT_CONNECTED.into());
@@ -666,10 +749,12 @@ impl Session {
 
     // ------------------------------------------------------------ slave object dictionary
 
+    /// NMT state and dictionary of our node, in slave mode.
     pub fn od(&self) -> Option<(u8, Od)> {
         self.slave().map(|s| s.snapshot())
     }
 
+    /// Selects an entry of our dictionary and puts its value in `od_value`.
     pub fn od_select(&mut self, key: (u16, u8)) {
         let Some((_, od)) = self.od() else { return };
         let Some(entry) = od.get(&key) else { return };
@@ -682,26 +767,39 @@ impl Session {
         self.od_selected = Some(key);
     }
 
+    /// Writes `od_value` into the selected entry.
     pub fn od_set(&mut self) -> Result<(), String> {
         let (Some(key), Some((_, od))) = (self.od_selected, self.od()) else {
             return Err("Select an entry first".into());
         };
-        let value = encode_value(od[&key].dtype, &self.od_value)?;
-        self.slave().unwrap().set_value(key.0, key.1, value)
+        let entry = od.get(&key).ok_or("Select an entry first")?;
+        let value = encode_value(entry.dtype, &self.od_value)?;
+        self.slave().ok_or(NOT_CONNECTED)?.set_value(key.0, key.1, value)
     }
 
     // ------------------------------------------------------------ trace
 
     /// Filter: COB-IDs in hex or name fragments ("185 705", "SDO", "PDO", ...); any token matches.
     pub fn trace_matches(&self, f: &Frame) -> bool {
-        let filter = self.trace_filter.trim().to_uppercase();
-        if filter.is_empty() {
-            return true;
+        let tokens = filter_tokens(&self.trace_filter);
+        tokens.is_empty() || cob_matches(&tokens, f.cob_id)
+    }
+
+    /// Indexes into `trace` of the frames matching the filter. Parses the filter once and
+    /// matches each COB-ID once, so it's much cheaper than `trace_matches` per frame.
+    pub fn trace_rows(&self) -> Vec<usize> {
+        let tokens = filter_tokens(&self.trace_filter);
+        if tokens.is_empty() {
+            return (0..self.trace.len()).collect();
         }
-        let name = describe_cob_id(f.cob_id).to_uppercase();
-        filter
-            .split_whitespace()
-            .any(|tok| name.contains(tok) || u16::from_str_radix(tok.trim_start_matches("0X"), 16) == Ok(f.cob_id))
+        let mut seen = [None::<bool>; 0x800];
+        (self.trace.iter().enumerate())
+            .filter(|(_, f)| match seen.get_mut(f.cob_id as usize) {
+                Some(m) => *m.get_or_insert_with(|| cob_matches(&tokens, f.cob_id)),
+                None => cob_matches(&tokens, f.cob_id),
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     // ------------------------------------------------------------ polling
@@ -712,7 +810,12 @@ impl Session {
         let results: Vec<Done> = link.results.try_iter().collect();
         let frames: Vec<Frame> = link.rx.try_iter().collect();
         let (bus, requests) = (link.bus.clone(), link.requests.clone());
-        let mut changed = !results.is_empty() || !frames.is_empty();
+        let bus_error = link.bus.take_error().map(|e| format!("Bus error: {e}"));
+        let emu_error =
+            (link.emulator.as_ref().and_then(|e| e.take_error())).map(|e| format!("Emulator bus error: {e}"));
+        let errors: Vec<String> = bus_error.into_iter().chain(emu_error).collect();
+        let mut changed = !results.is_empty() || !frames.is_empty() || !errors.is_empty();
+        self.messages.extend(errors);
         for done in results {
             self.on_done(done);
         }
@@ -746,10 +849,9 @@ impl Session {
         if let Some(requests) = requests {
             for j in self.sdo_jobs.iter_mut().filter(|j| j.active) {
                 if due(&mut j.next, j.period_ms) && !j.busy {
-                    j.busy = true;
                     let (op, node, index, sub, dtype, payload) =
                         (j.op, j.node, j.index, j.sub, j.dtype, j.payload.clone());
-                    let _ = requests.send(Request {
+                    let sent = requests.send(Request {
                         job: Some(j.id),
                         op,
                         node,
@@ -758,6 +860,15 @@ impl Session {
                         dtype,
                         payload,
                     });
+                    j.busy = sent.is_ok();
+                    if sent.is_err() {
+                        changed = true;
+                        j.active = false;
+                        self.messages.push(format!(
+                            "SDO {:04X}:{:02X} stopped: {SDO_WORKER_STOPPED}",
+                            j.index, j.sub
+                        ));
+                    }
                 }
             }
         }
@@ -847,6 +958,7 @@ impl Session {
 
     // ------------------------------------------------------------ workspace
 
+    /// The current state as a workspace file.
     pub fn workspace(&self) -> Workspace {
         Workspace {
             version: 1,
@@ -880,6 +992,7 @@ impl Session {
         }
     }
 
+    /// Disconnects and loads a workspace; cyclic jobs start inactive.
     pub fn apply_workspace(&mut self, ws: Workspace) -> Result<(), String> {
         self.disconnect();
         let clamp = |n: u8| n.clamp(1, 127);
@@ -909,11 +1022,13 @@ impl Session {
         Ok(())
     }
 
+    /// Parses and applies a workspace file.
     pub fn load_json(&mut self, json: &str) -> Result<(), String> {
         let ws: Workspace = serde_json::from_str(json).map_err(|e| e.to_string())?;
         self.apply_workspace(ws)
     }
 
+    /// The workspace as pretty JSON.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(&self.workspace()).unwrap()
     }
@@ -928,5 +1043,29 @@ impl Session {
         };
         (self.sdo.node, self.pdo.node, self.nmt.node) = nodes;
         self.update_pdo_cob();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_sdo_worker_is_reported() {
+        let mut s = Session::new();
+        s.conn.channel = "session-dead-worker".into();
+        s.conn.emulator = false;
+        s.connect().unwrap();
+        s.link.as_mut().unwrap().requests = Some(channel().0); // worker gone: its queue is closed
+        assert_eq!(s.sdo_transfer(Op::Read), Err(SDO_WORKER_STOPPED.into()));
+        assert!(!s.sdo_busy);
+
+        s.sdo.period_ms = 1;
+        s.add_sdo_job(Op::Read).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(s.poll());
+        let j = &s.sdo_jobs[0];
+        assert!(!j.active && !j.busy);
+        assert_eq!(s.messages, [format!("SDO 1008:00 stopped: {SDO_WORKER_STOPPED}")]);
     }
 }

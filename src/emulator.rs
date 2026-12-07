@@ -5,13 +5,14 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::bus::{CanBus, Frame};
 use crate::protocol::{DataType, HEARTBEAT, NMT, RPDO_BASE, SDO_RX, SDO_TX, SYNC, TPDO_BASE};
 
+/// One object dictionary entry; `value` is little-endian raw bytes.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub value: Vec<u8>,
@@ -19,8 +20,10 @@ pub struct Entry {
     pub dtype: DataType,
 }
 
+/// Object dictionary keyed by (index, sub-index).
 pub type Od = BTreeMap<(u16, u8), Entry>;
 
+/// The emulated node's dictionary (identity, heartbeat, TPDO1, test objects).
 pub fn default_dictionary(node_id: u8) -> Od {
     let mut od = Od::new();
     let mut add = |index, sub, value: Vec<u8>, writable, dtype| {
@@ -86,7 +89,9 @@ fn u32_at(od: &Od, key: (u16, u8)) -> u32 {
 
 impl Node {
     fn send(&self, cob: u16, data: &[u8]) {
-        let _ = self.bus.send(cob, data, false);
+        if let Err(e) = self.bus.send(cob, data, false) {
+            self.bus.report_error(format!("node {}: {e}", self.id));
+        }
     }
 
     fn boot(&mut self) {
@@ -290,19 +295,21 @@ impl Node {
 /// A running emulated node. Stops when dropped.
 pub struct EmulatedNode {
     pub node_id: u8,
+    bus: Arc<CanBus>,
     node: Arc<Mutex<Node>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl EmulatedNode {
+    /// Boots node `node_id` (1..127) on `bus` and runs it on its own thread.
     pub fn start(bus: Arc<CanBus>, node_id: u8) -> Result<Self, String> {
         if !(1..=127).contains(&node_id) {
             return Err("Node-ID must be 1..127".into());
         }
         let rx: Receiver<Frame> = bus.subscribe();
         let mut node = Node {
-            bus,
+            bus: bus.clone(),
             id: node_id,
             state: 0,
             od: default_dictionary(node_id),
@@ -318,42 +325,56 @@ impl EmulatedNode {
                 let (mut next_tick, mut next_hb, mut next_tpdo) = (start, start, start);
                 while !stop.load(Ordering::Relaxed) {
                     let wait = next_tick.saturating_duration_since(Instant::now());
+                    let lock = || node.lock().unwrap_or_else(|e| e.into_inner());
                     if let Ok(frame) = rx.recv_timeout(wait) {
-                        node.lock().unwrap().on_frame(&frame);
+                        lock().on_frame(&frame);
                     }
                     let now = Instant::now();
                     if now >= next_tick {
                         next_tick = now + Duration::from_millis(10);
-                        node.lock().unwrap().tick(now, &mut next_hb, &mut next_tpdo);
+                        lock().tick(now, &mut next_hb, &mut next_tpdo);
                     }
                 }
             })
         };
         Ok(Self {
             node_id,
+            bus,
             node,
             stop,
             thread: Some(thread),
         })
     }
 
+    /// The node, even if its thread panicked while holding the lock (then it's just no longer running).
+    fn lock(&self) -> MutexGuard<'_, Node> {
+        self.node.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// NMT state (0x00 boot-up, 0x04 stopped, 0x05 operational, 0x7F pre-operational).
     pub fn state(&self) -> u8 {
-        self.node.lock().unwrap().state
+        self.lock().state
     }
 
     /// NMT state and a copy of the object dictionary.
     pub fn snapshot(&self) -> (u8, Od) {
-        let node = self.node.lock().unwrap();
+        let node = self.lock();
         (node.state, node.od.clone())
     }
 
+    /// Raw value of an OD entry, None if it doesn't exist.
     pub fn get(&self, index: u16, sub: u8) -> Option<Vec<u8>> {
-        self.node.lock().unwrap().od.get(&(index, sub)).map(|e| e.value.clone())
+        self.lock().od.get(&(index, sub)).map(|e| e.value.clone())
+    }
+
+    /// First error sending on the node's bus after a quiet period (see `CanBus::take_error`).
+    pub fn take_error(&self) -> Option<String> {
+        self.bus.take_error()
     }
 
     /// Writes an entry as the application would (read-only only restricts SDO access).
     pub fn set_value(&self, index: u16, sub: u8, value: Vec<u8>) -> Result<(), String> {
-        let mut node = self.node.lock().unwrap();
+        let mut node = self.lock();
         let entry = node
             .od
             .get_mut(&(index, sub))
@@ -375,5 +396,26 @@ impl Drop for EmulatedNode {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_node_still_answers() {
+        let emu = EmulatedNode::start(CanBus::open("virtual", "emu-poison", 0).unwrap(), 4).unwrap();
+        let node = emu.node.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = node.lock().unwrap();
+            panic!("poison the node lock (expected in this test)");
+        })
+        .join();
+        assert!(emu.node.is_poisoned());
+        assert_eq!(emu.state(), 0x7F);
+        assert!(emu.snapshot().1.contains_key(&(0x2001, 0)));
+        emu.set_value(0x2001, 0, vec![1, 2]).unwrap();
+        assert_eq!(emu.get(0x2001, 0), Some(vec![1, 2]));
     }
 }

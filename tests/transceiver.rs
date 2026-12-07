@@ -120,6 +120,46 @@ fn nmt_pdo_roundtrip() {
     ));
 }
 
+#[test]
+fn cancel_ends_transfer_quietly() {
+    let channel = unique("cancel");
+    let watch = CanBus::open("virtual", &channel, 0).unwrap();
+    let seen = watch.subscribe();
+    let client = Arc::new(SdoClient::new(
+        CanBus::open("virtual", &channel, 0).unwrap(),
+        Duration::from_secs(5),
+    ));
+    let c = client.clone();
+    let start = Instant::now();
+    let worker = std::thread::spawn(move || c.upload(NODE, 0x1008, 0));
+    assert!(seen.recv_timeout(Duration::from_secs(1)).is_ok()); // the request; nobody answers
+    client.cancel();
+    let result = worker.join().unwrap();
+    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+    assert!(matches!(result, Err(SdoError::Other(m)) if m.contains("cancelled")));
+    assert!(client.download(NODE, 0x2001, 0, &[1, 2]).is_err()); // later transfers fail too
+    assert!(seen.recv_timeout(Duration::from_millis(200)).is_err()); // no abort, no new request
+
+    // Disconnecting the session cancels its transfer in flight: no timeout abort follows
+    let mut s = Session::new();
+    s.conn.channel = unique("cancel-session");
+    s.conn.emulator = false;
+    s.sdo.timeout_ms = 300;
+    let watch = CanBus::open("virtual", &s.conn.channel, 0).unwrap();
+    let seen = watch.subscribe();
+    s.connect().unwrap();
+    s.sdo.node = 9;
+    s.sdo_transfer(Op::Read).unwrap();
+    assert!(
+        seen.recv_timeout(Duration::from_secs(1))
+            .is_ok_and(|f| f.cob_id == 0x609)
+    );
+    let start = Instant::now();
+    s.disconnect();
+    assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
+    assert!(seen.recv_timeout(Duration::from_millis(700)).is_err());
+}
+
 // ---------------------------------------------------------------- session (the window's logic)
 
 fn pump(s: &mut Session, mut cond: impl FnMut(&Session) -> bool, timeout_s: f64) -> bool {
@@ -315,6 +355,11 @@ fn session_end_to_end() {
             .filter(|f| s.trace_matches(f))
             .all(|f| f.cob_id == 0 || f.cob_id == 0x80 || f.cob_id >= 0x700)
     );
+    for filter in ["", "183", "nmt sync", "0x203 sdo", "pdo"] {
+        s.trace_filter = filter.into();
+        let slow: Vec<usize> = (0..s.trace.len()).filter(|&i| s.trace_matches(&s.trace[i])).collect();
+        assert_eq!(s.trace_rows(), slow, "{filter:?}");
+    }
     s.trace_paused = true;
     pump(&mut s, |_| false, 0.05);
     let len = s.trace.len();
@@ -405,6 +450,56 @@ fn session_slave_mode() {
 
     s.disconnect();
     assert!(s.slave().is_none() && s.od().is_none());
+}
+
+/// Needs `canopen-emulator --interface udp_multicast --node 1` running in another process.
+#[test]
+#[ignore]
+fn udp_multicast_external_emulator() {
+    let bus = CanBus::open("udp_multicast", "239.74.163.2", 0).unwrap();
+    let client = SdoClient::new(bus.clone(), Duration::from_secs(1));
+    assert_eq!(client.upload(1, 0x1008, 0).unwrap(), b"CANopen Emulator");
+    assert_eq!(bus.take_error(), None);
+}
+
+/// Timing only: `cargo test --release --test transceiver trace_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn trace_timing() {
+    let mut s = Session::new();
+    s.trace.extend((0..5000u16).map(|i| Frame {
+        ts: 0.0,
+        cob_id: [0x185, 0x605, 0x585, 0x080, 0x705, 0x203][i as usize % 6],
+        data: vec![0; 8],
+        rx: true,
+        rtr: false,
+    }));
+    s.trace_filter = "185 SDO".into();
+    let reps = 50;
+    let t = Instant::now();
+    let mut n = 0;
+    for _ in 0..reps {
+        n = s.trace.iter().filter(|f| s.trace_matches(f)).count();
+    }
+    println!("trace_matches x5000: {:?} per render ({n} rows)", t.elapsed() / reps);
+    let t = Instant::now();
+    for _ in 0..reps {
+        n = s.trace_rows().len();
+    }
+    println!("trace_rows x5000: {:?} per render ({n} rows)", t.elapsed() / reps);
+
+    // poll() with a burst of 5000 received frames
+    s.conn.channel = unique("timing");
+    s.conn.emulator = false;
+    s.connect().unwrap();
+    let other = CanBus::open("virtual", &s.conn.channel, 0).unwrap();
+    for i in 0..5000u16 {
+        other.send(0x180 + (i % 100) + 1, &[0; 8], false).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    s.poll();
+    println!("poll() with a 5000-frame burst: {:?} (rx {})", t.elapsed(), s.rx_count);
 }
 
 #[test]
