@@ -107,58 +107,65 @@ impl Main {
             ("Result", 0.),
             ("", 80.),
         ];
-        let jobs = table(
-            "sdo-jobs",
-            JOB_COLS,
-            s.sdo_jobs.len(),
-            None,
-            cx,
-            |m: &mut Main, i, _, cx| {
-                let j = &m.s.sdo_jobs[i];
-                let id = j.id;
-                let cells = vec![
-                    Switch::new(("sdo-on", id))
-                        .checked(j.active)
-                        .small()
-                        .on_change(Self::run(cx, move |s, on: &bool| s.set_sdo_job(id, *on)))
-                        .into_any_element(),
-                    text(j.node.to_string()),
-                    text(if j.op == Op::Read { "read" } else { "write" }),
-                    mono(format!("{:04X}:{:02X}", j.index, j.sub), cx),
-                    text(j.dtype.name()),
-                    text(format!("{} ms", j.period_ms)),
-                    text(j.count.to_string()),
-                    text(j.updated.map(clock).unwrap_or_default()),
-                    div()
-                        .when(!j.ok, |d| d.text_color(cx.theme().danger))
-                        .child(j.result.clone())
-                        .into_any_element(),
-                    h_flex()
-                        .when(j.plottable(), |d| {
-                            d.child(
-                                Button::new(("sdo-plot", id))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Plot")
-                                    .on_click(cx.listener(move |m, _, _, cx| m.open_plot(PlotTarget::Sdo(id), cx))),
-                            )
-                        })
-                        .child(
-                            Button::new(("sdo-del", id))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .tooltip("Remove")
-                                .on_click(cx.listener(move |m, _, _, cx| {
-                                    m.s.remove_sdo_job(id);
-                                    cx.notify()
-                                })),
-                        )
-                        .into_any_element(),
-                ];
-                (cells, Tone::Normal)
-            },
-        );
+        let jobs =
+            table(
+                "sdo-jobs",
+                JOB_COLS,
+                s.sdo_jobs.len(),
+                None,
+                Some(|m: &mut Main, i, window, cx| {
+                    if let Some(id) = m.s.sdo_jobs.get(i).map(|j| j.id) {
+                        m.open_job_dialog(JobKind::Sdo, Some(id), window, cx)
+                    }
+                }),
+                cx,
+                |m: &mut Main, i, _, cx| {
+                    let j = &m.s.sdo_jobs[i];
+                    let id = j.id;
+                    let cells =
+                        vec![
+                            stop_click(
+                                ("sdo-on-cell", id),
+                                Switch::new(("sdo-on", id))
+                                    .checked(j.active)
+                                    .small()
+                                    .on_change(Self::run(cx, move |s, on: &bool| s.set_sdo_job(id, *on))),
+                            ),
+                            text(j.node.to_string()),
+                            text(if j.op == Op::Read { "read" } else { "write" }),
+                            mono(format!("{:04X}:{:02X}", j.index, j.sub), cx),
+                            text(j.dtype.name()),
+                            text(format!("{} ms", j.period_ms)),
+                            text(j.count.to_string()),
+                            text(j.updated.map(clock).unwrap_or_default()),
+                            div()
+                                .when(!j.ok, |d| d.text_color(cx.theme().danger))
+                                .child(j.result.clone())
+                                .into_any_element(),
+                            stop_click(
+                                ("sdo-buttons", id),
+                                h_flex()
+                                    .when(j.plottable(), |d| {
+                                        d.child(Button::new(("sdo-plot", id)).xsmall().ghost().label("Plot").on_click(
+                                            cx.listener(move |m, _, _, cx| m.open_plot(PlotTarget::Sdo(id), cx)),
+                                        ))
+                                    })
+                                    .child(
+                                        Button::new(("sdo-del", id))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .tooltip("Remove")
+                                            .on_click(cx.listener(move |m, _, _, cx| {
+                                                m.s.remove_sdo_job(id);
+                                                cx.notify()
+                                            })),
+                                    ),
+                            ),
+                        ];
+                    (cells, Tone::Normal)
+                },
+            );
 
         const LOG_COLS: &[Col] = &[
             ("Time", 112.),
@@ -172,6 +179,7 @@ impl Main {
             "sdo-log",
             LOG_COLS,
             s.sdo_log.len(),
+            None,
             None,
             cx,
             |m: &mut Main, i, _, cx| {

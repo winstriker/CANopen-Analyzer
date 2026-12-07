@@ -25,7 +25,7 @@ impl Main {
             ("Raw", 240.),
             ("Value", 0.),
         ];
-        let rows = table("od", COLS, keys.len(), None, cx, move |m: &mut Main, i, _, cx| {
+        let rows = table("od", COLS, keys.len(), None, None, cx, move |m: &mut Main, i, _, cx| {
             let key = keys[i];
             let Some((_, od)) = m.s.od() else {
                 return (Vec::new(), Tone::Normal);

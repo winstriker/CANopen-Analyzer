@@ -169,12 +169,17 @@ pub(super) enum Tone {
     Selected,
 }
 
-/// A virtualized table; `row` returns the cells and tone of row `i`.
+/// Called with the index of a clicked table row.
+pub(super) type RowClick<V> = fn(&mut V, usize, &mut Window, &mut Context<V>);
+
+/// A virtualized table; `row` returns the cells and tone of row `i`. Rows are clickable with `on_click`;
+/// wrap buttons and switches in rows with `stop_click`, or clicking them clicks the row too.
 pub(super) fn table<V: 'static>(
     id: &'static str,
     cols: &'static [Col],
     count: usize,
     scroll: Option<&UniformListScrollHandle>,
+    on_click: Option<RowClick<V>>,
     cx: &Context<V>,
     row: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) -> (Vec<AnyElement>, Tone) + 'static,
 ) -> Div {
@@ -211,7 +216,12 @@ pub(super) fn table<V: 'static>(
                             d.bg(theme.table_even)
                         })
                         .hover(|d| d.bg(theme.table_hover))
+                        .when_some(on_click, |d, f| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |v, _, window, cx| f(v, i, window, cx)))
+                        })
                         .children(cells.into_iter().zip(cols).map(|(c, &(_, w))| cell(w).child(c)))
+                        .test_support() // rows can be clicked in UI tests; nothing without test-support
                 })
                 .collect::<Vec<_>>()
         }),
@@ -219,6 +229,15 @@ pub(super) fn table<V: 'static>(
     .flex_1()
     .when_some(scroll, |l, s| l.track_scroll(s));
     v_flex().flex_1().min_h_0().child(header).child(list)
+}
+
+/// `el` in a wrapper whose clicks don't reach a clickable row (gpui-kit buttons and switches let them through).
+pub(super) fn stop_click(id: impl Into<ElementId>, el: impl IntoElement) -> AnyElement {
+    div()
+        .id(id)
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(el)
+        .into_any_element()
 }
 
 pub(super) fn text(s: impl Into<SharedString>) -> AnyElement {

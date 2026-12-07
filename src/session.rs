@@ -555,6 +555,15 @@ pub fn od_text(dtype: DataType, raw: &[u8]) -> String {
     decode_value(dtype, raw).unwrap_or_else(|_| hex(raw))
 }
 
+/// Value text that `encode_value` turns back into `payload` (floats at full precision, no "(0x…)").
+fn value_text(dtype: DataType, payload: &[u8]) -> String {
+    match (dtype, payload.len()) {
+        (DataType::F32, 4) => f32::from_le_bytes(payload.try_into().unwrap()).to_string(),
+        (DataType::F64, 8) => f64::from_le_bytes(payload.try_into().unwrap()).to_string(),
+        _ => od_text(dtype, payload).split(" (0x").next().unwrap_or_default().into(),
+    }
+}
+
 /// Forms, jobs, received data and the open connection.
 #[derive(Default)]
 pub struct Session {
@@ -568,6 +577,8 @@ pub struct Session {
     pub pdo_preset: Option<usize>,
     /// Next sequence step for the PDO form's pattern.
     pub step: StepForm,
+    /// The forms as they were before a job was loaded into them for editing (see `edit_sdo_job`).
+    edit_backup: Option<(SdoForm, PdoForm, Option<usize>)>,
     pub sdo_jobs: Vec<SdoJob>,
     pub pdo_jobs: Vec<PdoJob>,
     /// Newest first, at most `LOG_LIMIT`.
@@ -817,6 +828,100 @@ impl Session {
             busy: false,
             next,
         });
+    }
+
+    /// Loads cyclic SDO `id` into the form for editing (the form is restored by `end_job_edit`); its op, or
+    /// None if it's gone.
+    pub fn edit_sdo_job(&mut self, id: u64) -> Option<Op> {
+        let j = self.sdo_jobs.iter().find(|j| j.id == id)?;
+        let form = SdoForm {
+            node: j.node,
+            index: format!("0x{:04X}", j.index),
+            sub: format!("0x{:02X}", j.sub),
+            dtype: j.dtype,
+            value: if j.op == Op::Write {
+                value_text(j.dtype, &j.payload)
+            } else {
+                String::new()
+            },
+            period_ms: j.period_ms,
+            ..self.sdo.clone()
+        };
+        let op = j.op;
+        self.backup_forms();
+        self.sdo = form;
+        Some(op)
+    }
+
+    /// Loads cyclic PDO `id` into the form for editing (the form is restored by `end_job_edit`); false if
+    /// it's gone. Picks the preset the COB-ID belongs to, if any.
+    pub fn edit_pdo_job(&mut self, id: u64) -> bool {
+        let Some((cob, data, period_ms, pattern)) =
+            (self.pdo_jobs.iter().find(|j| j.id == id)).map(|j| (j.cob, hex(&j.data), j.period_ms, j.pattern.clone()))
+        else {
+            return false;
+        };
+        self.backup_forms();
+        let slave = self.is_slave().then_some(self.conn.slave_node as u16);
+        self.pdo_preset = PDO_PRESETS.iter().position(|&(_, base)| {
+            let node = cob.wrapping_sub(base);
+            (1..=127).contains(&node) && slave.is_none_or(|n| n == node)
+        });
+        if let (Some(p), None) = (self.pdo_preset, slave) {
+            self.pdo.node = (cob - PDO_PRESETS[p].1) as u8;
+        }
+        self.pdo = PdoForm {
+            cob: format!("0x{cob:03X}"),
+            data,
+            period_ms,
+            pattern,
+            ..self.pdo.clone()
+        };
+        true
+    }
+
+    fn backup_forms(&mut self) {
+        if self.edit_backup.is_none() {
+            self.edit_backup = Some((self.sdo.clone(), self.pdo.clone(), self.pdo_preset));
+        }
+    }
+
+    /// A job is loaded into the form for editing.
+    pub fn is_editing_job(&self) -> bool {
+        self.edit_backup.is_some()
+    }
+
+    /// Puts back the forms saved when editing started.
+    pub fn end_job_edit(&mut self) {
+        if let Some((sdo, pdo, preset)) = self.edit_backup.take() {
+            (self.sdo, self.pdo, self.pdo_preset) = (sdo, pdo, preset);
+        }
+    }
+
+    /// Replaces cyclic SDO `id` with the form; it keeps its place, id and on/off state, and starts counting
+    /// and plotting again.
+    pub fn replace_sdo_job(&mut self, id: u64, op: Op) -> Result<(), String> {
+        let at = (self.sdo_jobs.iter().position(|j| j.id == id)).ok_or("This cyclic SDO was removed")?;
+        self.add_sdo_job(op)?;
+        let new = self.sdo_jobs.pop().expect("just added");
+        let old = &self.sdo_jobs[at];
+        self.sdo_jobs[at] = SdoJob {
+            id,
+            active: old.active,
+            busy: old.busy,
+            ..new
+        };
+        Ok(())
+    }
+
+    /// Replaces cyclic PDO `id` with the form (data and pattern), like `replace_sdo_job`.
+    pub fn replace_pdo_job(&mut self, id: u64) -> Result<(), String> {
+        let at = (self.pdo_jobs.iter().position(|j| j.id == id)).ok_or("This cyclic PDO was removed")?;
+        self.add_pdo_job()?;
+        let new = self.pdo_jobs.pop().expect("just added");
+        let active = self.pdo_jobs[at].active;
+        self.pdo_jobs[at] = PdoJob { id, active, ..new };
+        Ok(())
     }
 
     /// Id, period (at least 1 ms) and first due time of a new cyclic job.
@@ -1278,6 +1383,75 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_jobs() {
+        // A cyclic SDO write loads back into the form, is replaced in place, and the form comes back
+        let mut s = Session::new();
+        s.sdo.index = "0x2001".into();
+        s.sdo.dtype = DataType::U16;
+        s.sdo.value = "1234".into();
+        s.sdo.period_ms = 50;
+        s.add_sdo_job(Op::Write).unwrap();
+        s.sdo = SdoForm::default();
+        let page = s.sdo.clone();
+        let id = s.sdo_jobs[0].id;
+        assert_eq!(s.edit_sdo_job(id), Some(Op::Write));
+        assert!(s.is_editing_job());
+        assert_eq!(
+            (s.sdo.index.as_str(), s.sdo.dtype, s.sdo.value.as_str(), s.sdo.period_ms),
+            ("0x2001", DataType::U16, "1234", 50)
+        );
+        s.sdo.sub = "0x01".into();
+        s.sdo.period_ms = 70;
+        s.sdo_jobs[0].count = 9;
+        s.replace_sdo_job(id, Op::Read).unwrap();
+        let j = &s.sdo_jobs[0];
+        assert_eq!(
+            (s.sdo_jobs.len(), j.id, j.sub, j.op, j.period_ms, j.count),
+            (1, id, 1, Op::Read, 70, 0)
+        );
+        s.end_job_edit();
+        assert!(!s.is_editing_job() && s.sdo == page);
+        assert!(s.replace_sdo_job(999, Op::Read).is_err() && s.sdo_jobs.len() == 1);
+        assert_eq!(s.edit_sdo_job(999), None);
+        assert!(!s.is_editing_job());
+        for (dtype, value) in [
+            (DataType::F32, "0.1"),
+            (DataType::F64, "-1.234567891"),
+            (DataType::Str, "a b"),
+        ] {
+            let payload = encode_value(dtype, value).unwrap();
+            assert_eq!(value_text(dtype, &payload), value);
+        }
+
+        // Cyclic PDOs: the preset is found from the COB-ID, else Custom
+        s.pdo_preset = None;
+        s.pdo.cob = "0x305".into();
+        s.pdo.data = "01 02".into();
+        s.pdo.pattern.wave = Wave::Square;
+        s.add_pdo_job().unwrap();
+        s.pdo.cob = "0x7FF".into();
+        s.add_pdo_job().unwrap();
+        s.pdo_jobs[0].active = true;
+        let page = (s.pdo.clone(), s.pdo_preset);
+        let id = s.pdo_jobs[0].id;
+        assert!(s.edit_pdo_job(id));
+        assert_eq!((s.pdo_preset, s.pdo.node, s.pdo.cob.as_str()), (Some(1), 5, "0x305"));
+        assert_eq!((s.pdo.data.as_str(), s.pdo.pattern.wave), ("01 02", Wave::Square));
+        s.pdo.data = "03".into();
+        s.replace_pdo_job(id).unwrap();
+        let j = &s.pdo_jobs[0];
+        assert_eq!(
+            (j.id, j.cob, j.data.as_slice(), j.active),
+            (id, 0x305, &[3u8][..], true)
+        );
+        s.end_job_edit();
+        assert_eq!((s.pdo.clone(), s.pdo_preset), page);
+        assert!(s.edit_pdo_job(s.pdo_jobs[1].id));
+        assert_eq!(s.pdo_preset, None);
+        assert!(s.replace_pdo_job(999).is_err() && s.pdo_jobs.len() == 2);
+    }
 
     #[test]
     fn dead_sdo_worker_is_reported() {

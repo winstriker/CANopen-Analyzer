@@ -1,4 +1,6 @@
-//! The dialog that sets up a new cyclic SDO or PDO. Its inputs edit the page's form (the same session fields).
+//! The dialog that sets up a new cyclic SDO or PDO, or edits one. Its inputs edit the page's form (the same
+//! session fields); to edit a job, the job is loaded into the form and the form is put back when the dialog
+//! closes (`Main::tick`).
 
 use canopen_transceiver::protocol::hex;
 use canopen_transceiver::session::*;
@@ -12,24 +14,43 @@ use super::widgets::*;
 use super::{F, JobKind, Main};
 
 impl Main {
-    pub(super) fn open_job_dialog(&mut self, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the dialog for a new job, or for job `edit`.
+    pub(super) fn open_job_dialog(
+        &mut self,
+        kind: JobKind,
+        edit: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = edit {
+            let found = match kind {
+                JobKind::Sdo => self.s.edit_sdo_job(id).map(|op| self.job_op = op).is_some(),
+                JobKind::Pdo => self.s.edit_pdo_job(id),
+            };
+            if !found {
+                return;
+            }
+            self.sync_fields(true, window, cx);
+        }
         let main = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
-            main.update(cx, |m, cx| m.job_dialog(kind, dialog, cx))
+            main.update(cx, |m, cx| m.job_dialog(kind, edit, dialog, cx))
         });
     }
 
-    fn job_dialog(&self, kind: JobKind, dialog: Dialog, cx: &mut Context<Self>) -> Dialog {
-        let (title, body, add_id) = match kind {
-            JobKind::Sdo => ("New cyclic SDO", self.sdo_job_form(cx), "sdo-job-add"),
-            JobKind::Pdo => ("New cyclic PDO", self.pdo_job_form(cx), "pdo-job-add"),
+    fn job_dialog(&self, kind: JobKind, edit: Option<u64>, dialog: Dialog, cx: &mut Context<Self>) -> Dialog {
+        let (title, body, add_id) = match (kind, edit) {
+            (JobKind::Sdo, None) => ("New cyclic SDO", self.sdo_job_form(cx), "sdo-job-add"),
+            (JobKind::Sdo, Some(_)) => ("Edit cyclic SDO", self.sdo_job_form(cx), "sdo-job-save"),
+            (JobKind::Pdo, None) => ("New cyclic PDO", self.pdo_job_form(cx), "pdo-job-add"),
+            (JobKind::Pdo, Some(_)) => ("Edit cyclic PDO", self.pdo_job_form(cx), "pdo-job-save"),
         };
         let add = Button::new(add_id)
             .small()
             .primary()
-            .label("Add")
+            .label(if edit.is_some() { "Save" } else { "Add" })
             .on_click(cx.listener(move |m, _, window, cx| {
-                if m.add_job(kind, window, cx) {
+                if m.add_job(kind, edit, window, cx) {
                     window.close_dialog(cx);
                 }
             }));
@@ -44,22 +65,25 @@ impl Main {
             .w(px(720.))
             .child(body)
             .footer(DialogFooter::new().child(cancel).child(add))
-            // Enter adds the job and closes, except in the step fields, where it adds the step
+            // Enter adds (saves) the job and closes, except in the step fields, where it adds the step
             .on_ok(move |_, window, cx| {
                 main.update(cx, |m, cx| {
                     let in_step = [F::StepAt, F::StepData]
                         .iter()
                         .any(|&f| m.field(f).read(cx).focus_handle(cx).is_focused(window));
-                    !in_step && m.add_job(kind, window, cx)
+                    !in_step && m.add_job(kind, edit, window, cx)
                 })
             })
     }
 
-    /// Adds the job set up in the dialog; false (and an error shown) if the form is invalid.
-    fn add_job(&mut self, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let r = match kind {
-            JobKind::Sdo => self.s.add_sdo_job(self.job_op),
-            JobKind::Pdo => self.s.add_pdo_job(),
+    /// Adds the job set up in the dialog, or replaces job `edit` with it; false (and an error shown) if the
+    /// form is invalid.
+    fn add_job(&mut self, kind: JobKind, edit: Option<u64>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let r = match (kind, edit) {
+            (JobKind::Sdo, None) => self.s.add_sdo_job(self.job_op),
+            (JobKind::Sdo, Some(id)) => self.s.replace_sdo_job(id, self.job_op),
+            (JobKind::Pdo, None) => self.s.add_pdo_job(),
+            (JobKind::Pdo, Some(id)) => self.s.replace_pdo_job(id),
         };
         let ok = r.is_ok();
         self.report(r, window, cx);

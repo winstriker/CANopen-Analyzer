@@ -122,6 +122,37 @@ async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
         assert_eq!((j.op, j.index, j.period_ms, j.active), (Op::Read, 0x1017, 20, true));
     });
 
+    // Its switch doesn't open the dialog; clicking the row opens it filled in, Save replaces the job, and the
+    // page's form comes back when the dialog closes
+    let id = cx.update(|cx| main.read(cx).s.sdo_jobs[0].id);
+    click(handle, cx, ("sdo-on", id));
+    assert!(!dialog_open(handle, cx));
+    click(handle, cx, ("sdo-on", id));
+    type_into(handle, cx, F::SdoIndex, "0x1008");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("sdo-jobs").click(0usize, cx);
+    })
+    .unwrap();
+    assert!(dialog_open(handle, cx));
+    cx.update(|cx| assert_eq!(main.read(cx).field(F::JobSdoIndex).read(cx).value(), "0x1017"));
+    type_into(handle, cx, F::SdoPeriod, "30");
+    click(handle, cx, "sdo-job-save");
+    assert!(!dialog_open(handle, cx));
+    cx.executor().advance_clock(Duration::from_millis(5));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let m = main.read(cx);
+        let j = &m.s.sdo_jobs[0];
+        assert_eq!(
+            (m.s.sdo_jobs.len(), j.id, j.index, j.period_ms, j.active),
+            (1, id, 0x1017, 30, true)
+        );
+        assert!(!m.s.is_editing_job());
+        assert_eq!((m.s.sdo.index.as_str(), m.s.sdo.period_ms), ("0x1008", 20));
+        assert_eq!(m.field(F::SdoIndex).read(cx).value(), "0x1008");
+    });
+
     // Network tab: NMT start, then the emulator's TPDO1 shows up
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -187,6 +218,7 @@ async fn drives_the_session_through_the_window(cx: &mut TestAppContext) {
         j.id
     });
     click(handle, cx, ("pdo-job-plot", id));
+    assert!(!dialog_open(handle, cx)); // a button in the row doesn't open the job
     cx.run_until_parked();
     cx.update(|cx| assert!(main.read(cx).plots.iter().any(|(t, _)| *t == PlotTarget::PdoJob(id))));
 

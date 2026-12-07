@@ -486,7 +486,11 @@ impl Main {
                         }
                         m.sync_fields(true, window, cx);
                     }
-                    m.open_job_dialog(kind, window, cx)
+                    // SDO: the edit dialog of the job added above
+                    let edit = (kind == JobKind::Sdo)
+                        .then(|| m.s.sdo_jobs.first().map(|j| j.id))
+                        .flatten();
+                    m.open_job_dialog(kind, edit, window, cx)
                 });
                 wait(1000).await;
                 let _ = Self::in_window(&this, cx, |_, window, cx| {
@@ -611,7 +615,7 @@ impl Main {
         h_flex()
             .child(
                 button(ids[0], IconName::Plus, "Add")
-                    .on_click(cx.listener(move |m, _, window, cx| m.open_job_dialog(kind, window, cx))),
+                    .on_click(cx.listener(move |m, _, window, cx| m.open_job_dialog(kind, None, window, cx))),
             )
             .child(button(ids[1], IconName::Play, "Start all").on_click(Self::run(cx, move |s, _| set(s, 0, true))))
             .child(button(ids[2], IconName::Pause, "Stop all").on_click(Self::run(cx, move |s, _| set(s, 0, false))))
@@ -619,6 +623,12 @@ impl Main {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dirty |= self.s.poll();
+        // The edit dialog closed (saved, cancelled, Esc...): give the page its form back
+        if self.s.is_editing_job() && !window.has_active_dialog(cx) {
+            self.s.end_job_edit();
+            self.sync_fields(true, window, cx);
+            cx.notify();
+        }
         for msg in std::mem::take(&mut self.s.messages) {
             window.push_notification(Notification::error(msg), cx);
         }

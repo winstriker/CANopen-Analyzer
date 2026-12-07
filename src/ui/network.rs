@@ -82,6 +82,7 @@ impl Main {
             NODE_COLS,
             ids.len(),
             None,
+            None,
             cx,
             move |m: &mut Main, i, _, cx| {
                 let Some(n) = ids.get(i).and_then(|id| m.s.nodes.get(id)) else {

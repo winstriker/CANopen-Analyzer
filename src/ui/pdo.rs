@@ -78,38 +78,49 @@ impl Main {
             JOB_COLS,
             s.pdo_jobs.len(),
             None,
+            Some(|m: &mut Main, i, window, cx| {
+                if let Some(id) = m.s.pdo_jobs.get(i).map(|j| j.id) {
+                    m.open_job_dialog(JobKind::Pdo, Some(id), window, cx)
+                }
+            }),
             cx,
             |m: &mut Main, i, _, cx| {
                 let j = &m.s.pdo_jobs[i];
                 let id = j.id;
                 let cells = vec![
-                    Switch::new(("pdo-on", id))
-                        .checked(j.active)
-                        .small()
-                        .on_change(Self::run(cx, move |s, on: &bool| s.set_pdo_job(id, *on)))
-                        .into_any_element(),
+                    stop_click(
+                        ("pdo-on-cell", id),
+                        Switch::new(("pdo-on", id))
+                            .checked(j.active)
+                            .small()
+                            .on_change(Self::run(cx, move |s, on: &bool| s.set_pdo_job(id, *on))),
+                    ),
                     mono(format!("0x{:03X}", j.cob), cx),
                     text(describe_cob_id(j.cob)),
                     text(format!("{} ms", j.period_ms)),
                     text(j.count.to_string()),
                     text(j.pattern.wave.name()),
                     mono(hex(j.history.back().map_or(&j.data, |(_, d)| d)), cx),
-                    Button::new(("pdo-job-plot", id))
-                        .xsmall()
-                        .ghost()
-                        .label("Plot")
-                        .on_click(cx.listener(move |m, _, _, cx| m.open_plot(PlotTarget::PdoJob(id), cx)))
-                        .into_any_element(),
-                    Button::new(("pdo-del", id))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Close)
-                        .tooltip("Remove")
-                        .on_click(cx.listener(move |m, _, _, cx| {
-                            m.s.remove_pdo_job(id);
-                            cx.notify()
-                        }))
-                        .into_any_element(),
+                    stop_click(
+                        ("pdo-job-plot-cell", id),
+                        Button::new(("pdo-job-plot", id))
+                            .xsmall()
+                            .ghost()
+                            .label("Plot")
+                            .on_click(cx.listener(move |m, _, _, cx| m.open_plot(PlotTarget::PdoJob(id), cx))),
+                    ),
+                    stop_click(
+                        ("pdo-del-cell", id),
+                        Button::new(("pdo-del", id))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip("Remove")
+                            .on_click(cx.listener(move |m, _, _, cx| {
+                                m.s.remove_pdo_job(id);
+                                cx.notify()
+                            })),
+                    ),
                 ];
                 (cells, Tone::Normal)
             },
@@ -129,6 +140,7 @@ impl Main {
             "pdo-rx",
             RX_COLS,
             cobs.len(),
+            None,
             None,
             cx,
             move |m: &mut Main, i, _, cx| {

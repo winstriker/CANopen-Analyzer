@@ -27,6 +27,7 @@ impl Main {
             COLS,
             self.trace_rows.len(),
             Some(&self.trace_scroll),
+            None,
             cx,
             |m: &mut Main, i, _, cx| {
                 let Some(f) = m.trace_rows.get(i).and_then(|&ix| m.s.trace.get(ix)) else {
