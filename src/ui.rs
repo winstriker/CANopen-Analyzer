@@ -15,47 +15,181 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Sizable, WindowExt, h_flex, resizable_panel, v_flex, v_resizable,
+    ActiveTheme, Disableable, IconName, Sizable, Theme, ThemeRegistry, WindowExt, h_flex, resizable_panel, v_flex,
+    v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-gpui_kit::actions!(canopen, [NewWorkspace, OpenWorkspace, SaveWorkspace, Quit]);
+gpui_kit::actions!(
+    canopen,
+    [NewWorkspace, OpenWorkspace, SaveWorkspace, OpenPreferences, Quit]
+);
 
 const EXT: &str = "canworkspace";
 
 pub fn init(cx: &mut App) {
-    let [n, o, s, q] = if cfg!(target_os = "macos") {
-        ["cmd-n", "cmd-o", "cmd-s", "cmd-q"]
+    let [n, o, s, p, q] = if cfg!(target_os = "macos") {
+        ["cmd-n", "cmd-o", "cmd-s", "cmd-,", "cmd-q"]
     } else {
-        ["ctrl-n", "ctrl-o", "ctrl-s", "ctrl-q"]
+        ["ctrl-n", "ctrl-o", "ctrl-s", "ctrl-,", "ctrl-q"]
     };
     cx.bind_keys([
         KeyBinding::new(n, NewWorkspace, None),
         KeyBinding::new(o, OpenWorkspace, None),
         KeyBinding::new(s, SaveWorkspace, None),
+        KeyBinding::new(p, OpenPreferences, None),
         KeyBinding::new(q, Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &OpenPreferences, cx| open_preferences(cx));
     cx.set_menus([
-        Menu::new("CANopen Transceiver").items([MenuItem::action("Quit", Quit)]),
+        Menu::new("CANopen Transceiver").items([
+            MenuItem::action("Preferences…", OpenPreferences),
+            MenuItem::separator(),
+            MenuItem::action("Quit", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("New Workspace", NewWorkspace),
             MenuItem::action("Open Workspace…", OpenWorkspace),
             MenuItem::action("Save Workspace As…", SaveWorkspace),
         ]),
     ]);
+    ThemeRegistry::global_mut(cx)
+        .load_themes_from_str(include_str!("../assets/themes.json"))
+        .expect("bundled themes");
+    let prefs = config_path("preferences.json")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    cx.set_global::<Prefs>(prefs);
+    apply_theme(cx);
 }
 
-fn autosave_path() -> Option<PathBuf> {
+/// A file in the app's config dir (none under tests, so they never touch the user's files).
+fn config_path(name: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    Some(
-        dirs::config_dir()?
-            .join("CanOpenTransceiver")
-            .join(format!("autosave.{EXT}")),
-    )
+    Some(dirs::config_dir()?.join("CanOpenTransceiver").join(name))
+}
+
+fn autosave_path() -> Option<PathBuf> {
+    config_path(&format!("autosave.{EXT}"))
+}
+
+// ---------------------------------------------------------------- preferences
+
+/// App preferences, saved apart from workspaces in `preferences.json`.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Prefs {
+    /// Theme name from the registry; empty = follow the system's light/dark appearance.
+    theme: String,
+}
+
+impl Global for Prefs {}
+
+/// Applies the theme chosen in the preferences.
+fn apply_theme(cx: &mut App) {
+    let name = cx.global::<Prefs>().theme.clone();
+    let registry = ThemeRegistry::global(cx);
+    let light = registry.default_light_theme().clone();
+    let dark = registry.default_dark_theme().clone();
+    match registry.themes().get(name.as_str()).cloned() {
+        Some(config) => Theme::update(cx, |t| t.apply_config(&config)),
+        None => {
+            Theme::update(cx, |t| {
+                t.light_theme = light;
+                t.dark_theme = dark;
+            });
+            Theme::sync_system_appearance(None, cx);
+        }
+    }
+}
+
+fn set_theme(name: String, cx: &mut App) {
+    cx.global_mut::<Prefs>().theme = name;
+    apply_theme(cx);
+    if let Some(path) = config_path("preferences.json") {
+        let json = serde_json::to_string_pretty(cx.global::<Prefs>()).unwrap_or_default();
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|_| std::fs::write(&path, json));
+    }
+}
+
+/// The open preferences window, so the menu item brings it to front instead of opening another.
+struct PrefsWindow(AnyWindowHandle);
+
+impl Global for PrefsWindow {}
+
+fn open_preferences(cx: &mut App) {
+    if let Some(&PrefsWindow(handle)) = cx.try_global::<PrefsWindow>()
+        && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+    {
+        return;
+    }
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("Preferences".into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(460.), px(240.)),
+            cx,
+        ))),
+        ..Default::default()
+    };
+    let task = gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| PrefsView));
+    cx.spawn(async move |cx| {
+        if let Ok((handle, _)) = task.await {
+            cx.update(|cx| cx.set_global(PrefsWindow(handle)));
+        }
+    })
+    .detach();
+}
+
+pub struct PrefsView;
+
+impl Render for PrefsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = cx.global::<Prefs>().theme.clone();
+        let mut themes = vec![(SharedString::from("System"), String::new())];
+        themes.extend(ThemeRegistry::global(cx).sorted_themes().iter().map(|t| {
+            let label = t.name.trim_start_matches("Default ").to_string();
+            (label.into(), t.name.to_string())
+        }));
+        let label = themes
+            .iter()
+            .find(|(_, name)| *name == current)
+            .map_or("System".into(), |(label, _)| label.clone());
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_2()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .text_sm()
+            .child(div().text_xs().text_color(theme.muted_foreground).child("Appearance"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(theme.radius)
+                    .child("Theme")
+                    .child(picker(
+                        Button::new("theme").label(label).outline(),
+                        themes,
+                        Some(current),
+                        &cx.entity(),
+                        |_, name, _, cx| set_theme(name, cx),
+                    )),
+            )
+    }
 }
 
 /// Wall-clock time of a frame timestamp, "12:34:56.789".
@@ -292,6 +426,11 @@ impl Main {
                 Field { state, get }
             })
             .collect();
+        subs.push(cx.observe_window_appearance(window, |_, window, cx| {
+            if cx.global::<Prefs>().theme.is_empty() {
+                Theme::sync_system_appearance(Some(window), cx);
+            }
+        }));
         subs.push(cx.on_app_quit(|m: &mut Main, _| {
             m.save_autosave();
             async {}
@@ -327,7 +466,7 @@ impl Main {
         main
     }
 
-    /// Saves `<prefix>-<name>.png` of every page and a plot (master, then slave mode), then quits.
+    /// Saves `<prefix>-<name>.png` of every page, a plot and the preferences (master, then slave mode), then quits.
     /// For checking the UI by eye, locally or from CI.
     #[cfg(feature = "screenshot")]
     pub fn screenshot_tour(&mut self, prefix: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -373,6 +512,13 @@ impl Main {
             let _ = this.update(cx, |m, cx| {
                 if let Some((_, handle)) = m.plots.first() {
                     let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-plot.png")));
+                }
+            });
+            let _ = cx.update(|_, cx| open_preferences(cx));
+            wait(1500).await;
+            let _ = cx.update(|_, cx| {
+                if let Some(&PrefsWindow(handle)) = cx.try_global::<PrefsWindow>() {
+                    let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-preferences.png")));
                 }
             });
             let _ = cx.update(|_, cx| cx.quit());
@@ -839,12 +985,14 @@ impl Main {
                 Button::new("workspace")
                     .ghost()
                     .small()
-                    .icon(IconName::FolderOpen)
-                    .tooltip("Workspace")
+                    .icon(IconName::Menu)
+                    .tooltip("Menu")
                     .dropdown_menu(|menu, _, _| {
-                        menu.menu("New", Box::new(NewWorkspace))
-                            .menu("Open…", Box::new(OpenWorkspace))
-                            .menu("Save As…", Box::new(SaveWorkspace))
+                        menu.menu("New Workspace", Box::new(NewWorkspace))
+                            .menu("Open Workspace…", Box::new(OpenWorkspace))
+                            .menu("Save Workspace As…", Box::new(SaveWorkspace))
+                            .separator()
+                            .menu("Preferences…", Box::new(OpenPreferences))
                     }),
             )
             .child(
@@ -2102,5 +2250,48 @@ mod tests {
             let s = &main.read(cx).s;
             assert!(!s.is_connected() && s.sdo_jobs.iter().all(|j| !j.active));
         });
+    }
+
+    #[gpui_kit::test]
+    async fn preferences_switch_themes(cx: &mut TestAppContext) {
+        use gpui_kit::component::{ActiveTheme as _, ThemeRegistry};
+        cx.update(gpui_kit::init);
+        cx.update(super::init);
+        cx.update(|cx| {
+            let names: Vec<String> = ThemeRegistry::global(cx)
+                .sorted_themes()
+                .iter()
+                .map(|t| t.name.to_string())
+                .collect();
+            for name in ["Default Light", "Default Dark", "Paper", "Mint", "Graphite", "Ocean"] {
+                assert!(names.iter().any(|n| n == name), "missing theme {name}");
+            }
+            // Every theme applies, with its own mode and colors
+            let mut backgrounds = Vec::new();
+            for name in &names {
+                super::set_theme(name.clone(), cx);
+                let theme = cx.theme();
+                assert_eq!(theme.theme_name().as_ref(), name.as_str());
+                assert_eq!(
+                    theme.is_dark(),
+                    name == "Default Dark" || name == "Graphite" || name == "Ocean"
+                );
+                backgrounds.push(theme.background);
+            }
+            backgrounds.dedup();
+            assert_eq!(backgrounds.len(), names.len());
+            // System: back to the default theme for the system's appearance
+            super::set_theme(String::new(), cx);
+            assert!(cx.theme().theme_name().starts_with("Default "));
+        });
+
+        // The menu action opens one preferences window, a second one only focuses it
+        let count = |cx: &mut TestAppContext| cx.update(|cx| cx.windows().len());
+        cx.update(|cx| cx.dispatch_action(&super::OpenPreferences));
+        cx.run_until_parked();
+        assert_eq!(count(cx), 1);
+        cx.update(|cx| cx.dispatch_action(&super::OpenPreferences));
+        cx.run_until_parked();
+        assert_eq!(count(cx), 1);
     }
 }
