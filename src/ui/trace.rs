@@ -1,6 +1,7 @@
 use canopen_transceiver::filter::{FILTER_HELP, FrameFilter};
 use canopen_transceiver::protocol::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollbarHandle;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -21,6 +22,7 @@ impl Main {
                 Some(e)
             }
         };
+        self.follow_scroll();
         if self.autoscroll && !self.trace_rows.is_empty() {
             self.trace_scroll
                 .scroll_to_item(self.trace_rows.len() - 1, ScrollStrategy::Top);
@@ -111,6 +113,7 @@ impl Main {
                         .checked(self.autoscroll)
                         .on_change(cx.listener(|m, on: &bool, _, cx| {
                             m.autoscroll = *on;
+                            m.scrolled_away = false; // switched by hand: scrolling doesn't turn it back on
                             cx.notify()
                         })),
                 )
@@ -156,6 +159,23 @@ impl Main {
             cx,
         )
         .size_full()
+    }
+
+    /// Scrolling up (wheel or scrollbar) turns Follow off; getting back to the last row turns it on again.
+    /// Reads the offset left by the last layout, before this frame scrolls to the end.
+    fn follow_scroll(&mut self) {
+        let h = &self.trace_scroll;
+        let offset = ScrollbarHandle::offset(h).y; // 0 at the top, negative below
+        let at_end = -offset + h.viewport_bounds().size.height >= h.content_size().height - px(1.);
+        // Moved up, not just a shorter panel (same offset) or a filter/clear (clamped, still at the end)
+        if self.autoscroll && offset > self.trace_offset && !at_end {
+            self.autoscroll = false;
+            self.scrolled_away = true;
+        } else if self.scrolled_away && at_end {
+            self.autoscroll = true;
+            self.scrolled_away = false;
+        }
+        self.trace_offset = offset;
     }
 
     /// Asks where to save, then starts the trace log there.

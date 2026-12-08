@@ -353,8 +353,12 @@ pub struct Main {
     /// Read or write, for the next cyclic SDO.
     job_op: Op,
     autoscroll: bool,
+    /// Follow was turned off by scrolling away from the last row; reaching it again turns it back on.
+    scrolled_away: bool,
     trace_rows: Vec<usize>, // indexes of the trace frames that pass the filter
     trace_scroll: UniformListScrollHandle,
+    /// Trace scroll offset seen by the last render, to tell a scroll up from a resize.
+    trace_offset: Pixels,
     plots: Vec<(PlotTarget, AnyWindowHandle)>,
     workspace_path: Option<PathBuf>,
     dirty: bool,
@@ -426,8 +430,10 @@ impl Main {
             page: Page::Sdo,
             job_op: Op::Read,
             autoscroll: true,
+            scrolled_away: false,
             trace_rows: Vec::new(),
             trace_scroll: UniformListScrollHandle::new(),
+            trace_offset: px(0.),
             plots: Vec::new(),
             workspace_path: None,
             dirty: false,

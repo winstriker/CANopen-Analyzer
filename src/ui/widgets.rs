@@ -5,6 +5,7 @@ use std::ops::Range;
 use canopen_transceiver::protocol::FieldKind;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -228,7 +229,15 @@ pub(super) fn table<V: 'static>(
     )
     .flex_1()
     .when_some(scroll, |l, s| l.track_scroll(s));
-    v_flex().flex_1().min_h_0().child(header).child(list)
+    v_flex()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(header)
+        .child(list)
+        .when_some(scroll, |d, s| {
+            d.child(Scrollbar::vertical(s).mode(ScrollbarMode::Always))
+        })
 }
 
 /// `el` in a wrapper whose clicks don't reach a clickable row (gpui-kit buttons and switches let them through).

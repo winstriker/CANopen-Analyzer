@@ -467,6 +467,88 @@ async fn plot_reopens_after_close(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn trace_follow_stops_on_scroll_up(cx: &mut TestAppContext) {
+    use canopen_transceiver::bus::Frame;
+    use gpui_kit::component::scroll::ScrollbarHandle;
+    use gpui_kit::{ScrollDelta, point};
+
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    let bounds = Bounds::new(Default::default(), size(px(1280.), px(900.)));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let (handle, main) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Main::new(window, cx))))
+        .await
+        .unwrap();
+    let push = |cx: &mut TestAppContext, n: usize| {
+        main.update(cx, |m, cx| {
+            m.s.trace.extend((0..n).map(|i| Frame {
+                ts: i as f64,
+                cob_id: 0x181,
+                data: vec![1],
+                rx: true,
+                rtr: false,
+            }));
+            cx.notify()
+        })
+    };
+    let scroll = |cx: &mut TestAppContext, dy: f32| {
+        // wheel over the first fully visible row (26 px each)
+        let top = cx.update(|cx| -ScrollbarHandle::offset(&main.read(cx).trace_scroll).y);
+        let row = (top / px(26.)).ceil() as usize;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let delta = ScrollDelta::Pixels(point(px(0.), px(dy)));
+            window.within("trace").scroll(row, delta, cx);
+            window.render_frame(cx);
+        })
+        .unwrap()
+    };
+    let render = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap()
+    };
+    let follow = |cx: &mut TestAppContext| cx.update(|cx| main.read(cx).autoscroll);
+    let at_end = |cx: &mut TestAppContext| cx.update(|cx| main.read(cx).trace_scroll.is_scrolled_to_end());
+
+    push(cx, 200);
+    render(cx);
+    render(cx);
+    assert_eq!(at_end(cx), Some(true));
+
+    scroll(cx, 300.); // up
+    assert!(!follow(cx));
+    push(cx, 50); // new frames don't pull the view down
+    render(cx);
+    assert_eq!(at_end(cx), Some(false));
+    assert!(!follow(cx));
+
+    scroll(cx, -100_000.); // back to the last row
+    assert!(follow(cx));
+    push(cx, 50);
+    render(cx);
+    render(cx);
+    assert_eq!(at_end(cx), Some(true));
+
+    // Turned off by hand: reaching the end doesn't turn it on
+    click(handle, cx, "autoscroll");
+    assert!(!follow(cx));
+    scroll(cx, 300.);
+    scroll(cx, -100_000.);
+    assert!(!follow(cx));
+    // On by hand while scrolled up: jumps to the end and stays on
+    scroll(cx, 300.);
+    click(handle, cx, "autoscroll");
+    render(cx);
+    render(cx);
+    assert!(follow(cx));
+    assert_eq!(at_end(cx), Some(true));
+}
+
+#[gpui_kit::test]
 async fn preferences_switch_themes(cx: &mut TestAppContext) {
     use gpui_kit::component::{ActiveTheme as _, ThemeRegistry};
     cx.update(gpui_kit::init);
