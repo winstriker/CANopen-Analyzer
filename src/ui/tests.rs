@@ -297,7 +297,7 @@ async fn cyclic_job_form_is_cleared_when_reopened(cx: &mut TestAppContext) {
 
 #[test]
 fn axis_ticks_and_ranges() {
-    use super::plot::{plot_ranges, ticks};
+    use super::plot::{closest_in_time, delta_text, pan, plot_ranges, thumb, ticks};
     assert_eq!(ticks(0.0, 10.0, 5, false), (vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0], 2.0));
     assert_eq!(ticks(100.3, 160.0, 4, true), (vec![105.0, 120.0, 135.0, 150.0], 15.0));
     assert_eq!(ticks(0.0, 0.9, 3, true).1, 0.5); // sub-second: decimal steps
@@ -312,6 +312,35 @@ fn axis_ticks_and_ranges() {
     assert_eq!(plot_ranges(&pts, None, (Some(-1.0), None)), [10.0, 30.0, -1.0, 105.0]);
     assert_eq!(plot_ranges(&pts, None, (Some(200.0), None))[2..], [-5.0, 105.0]); // min >= max: ignored
     assert_eq!(plot_ranges(&[(7.0, 3.0)], None, (None, None)), [6.5, 7.5, 2.0, 4.0]);
+    // Scrolling a zoom stays inside the data; a zoom as wide as the data doesn't move
+    assert_eq!(pan((12.0, 14.0), 1.0, (10.0, 30.0)), (13.0, 15.0));
+    assert_eq!(pan((12.0, 14.0), -5.0, (10.0, 30.0)), (10.0, 12.0));
+    assert_eq!(pan((12.0, 14.0), 50.0, (10.0, 30.0)), (28.0, 30.0));
+    assert_eq!(pan((5.0, 35.0), 1.0, (10.0, 30.0)), (5.0, 35.0));
+    // Cursor: the point closest in time
+    assert_eq!(closest_in_time(&pts, 24.0), Some((20.0, 100.0)));
+    assert_eq!(closest_in_time(&pts, 26.0), Some((30.0, 50.0)));
+    assert_eq!(closest_in_time(&pts, -5.0), Some((10.0, 0.0)));
+    assert_eq!(closest_in_time(&pts, 99.0), Some((30.0, 50.0)));
+    assert_eq!(closest_in_time(&[], 1.0), None);
+    assert_eq!(delta_text((1.0, 10.0), (1.7, 5.0)), ("+0.700".into(), "-5".into()));
+    assert_eq!(delta_text((2.0, 0.0), (1.5, 104.0)), ("-0.500".into(), "+104".into()));
+    // Scrollbar thumb: a quarter of the track where the range is (a vertical track has the top = max)
+    let at = |x: f32, y: f32, w: f32, h: f32| Bounds::new(gpui_kit::point(px(x), px(y)), size(px(w), px(h)));
+    assert_eq!(
+        thumb(at(0., 0., 200., 8.), false, (15.0, 20.0), (10.0, 30.0)),
+        at(50., 0., 50., 8.)
+    );
+    assert_eq!(
+        thumb(at(0., 0., 8., 200.), true, (15.0, 20.0), (10.0, 30.0)),
+        at(0., 100., 8., 50.)
+    );
+    assert_eq!(
+        thumb(at(0., 0., 200., 8.), false, (29.9, 30.0), (10.0, 30.0))
+            .size
+            .width,
+        px(20.)
+    ); // minimum
 }
 
 #[gpui_kit::test]
@@ -420,6 +449,62 @@ async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
     };
     assert_eq!(fields(cx), ("-20".into(), "".into())); // drag leaves the Y fields alone
 
+    // Scrolling moves the zoomed ranges: right in time, up in value, then stops at the end of the data
+    use gpui_kit::InputEvent as _;
+    let scroll = |cx: &mut TestAppContext, dx: f32, dy: f32| {
+        cx.update_window(handle, |_, window, cx| {
+            // A wheel turns with the mouse over the chart
+            let moved = gpui_kit::MouseMoveEvent {
+                position: at(0.5, 0.5),
+                ..Default::default()
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position: at(0.5, 0.5),
+                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(dx), px(dy))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+    };
+    let area = cx.update(|cx| plot.read(cx).area.get()); // the time scrollbar took some height
+    let w = f32::from(area.size.width);
+    let h = f32::from(area.size.height);
+    scroll(cx, -0.1 * w, 0.0);
+    let [sx0, sx1, sy0, sy1] = ranges(cx);
+    assert!(near(sx0, x0 + 0.55) && near(sx1, x1 + 0.55), "{sx0} {sx1}");
+    assert!(near(sy0, y0) && near(sy1, y1), "{sy0} {sy1}");
+    scroll(cx, 0.0, 0.1 * h);
+    let [_, _, sy0, sy1] = ranges(cx);
+    assert!(near(sy0, y0 + 11.5) && near(sy1, y1 + 11.5), "{sy0} {sy1}");
+    scroll(cx, -10.0 * w, 0.0);
+    let [sx0, sx1, ..] = ranges(cx);
+    assert!(near(sx0, 1005.5) && sx1 == 1011.0, "{sx0} {sx1}");
+
+    // Scrollbars: drag the time thumb left a tenth of its track (all data: 11 s), then the value thumb
+    // down a tenth (all data with margins: -10..210)
+    use super::plot::{thumb, tracks};
+    let [h_track, v_track] = tracks(area);
+    let drag = |cx: &mut TestAppContext, from: gpui_kit::Point<gpui_kit::Pixels>, to| {
+        cx.update_window(handle, |_, window, cx| window.drag(from, to, cx))
+            .unwrap()
+    };
+    let c = thumb(h_track, false, (sx0, sx1), (1000.0, 1011.0)).center();
+    drag(cx, c, gpui_kit::point(c.x - h_track.size.width * 0.1, c.y));
+    let [bx0, bx1, by0, by1] = ranges(cx);
+    assert!(near(bx0, sx0 - 1.1) && near(bx1, sx1 - 1.1), "{bx0} {bx1}");
+    let c = thumb(v_track, true, (by0, by1), (-10.0, 210.0)).center();
+    drag(cx, c, gpui_kit::point(c.x, c.y + v_track.size.height * 0.1));
+    let [_, _, vy0, vy1] = ranges(cx);
+    assert!(near(vy0, by0 - 22.0) && near(vy1, by1 - 22.0), "{vy0} {vy1}");
+
+    // Zooming paused the plot: a new frame doesn't show after Reset zoom
+    push(cx, 1012.0, 0);
+
     // Reset zoom: all data in time, values back to the Y fields (automatic where empty)
     click(handle, cx, "reset-zoom");
     assert_eq!(ranges(cx), [1000.0, 1011.0, -20.0, 210.0]);
@@ -429,6 +514,126 @@ async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
     click(handle, cx, "auto-range");
     assert_eq!(fields(cx), ("-10.0".into(), "210.0".into()));
     assert_eq!(ranges(cx), [1000.0, 1011.0, -10.0, 210.0]);
+
+    // Right-click: menu for the point at the mouse's time, wherever the mouse is vertically.
+    // Pin it, then measure from another one.
+    let area = cx.update(|cx| plot.read(cx).area.get());
+    let at = |fx: f32, fy: f32| gpui_kit::point(area.left() + area.size.width * fx, area.top() + area.size.height * fy);
+    let right_click = |cx: &mut TestAppContext, position| {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let moved = MouseMoveEvent {
+                position,
+                ..Default::default()
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+            let (button, click_count) = (MouseButton::Right, 1);
+            let down = MouseDownEvent {
+                button,
+                position,
+                click_count,
+                ..Default::default()
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            let up = MouseUpEvent {
+                button,
+                position,
+                click_count,
+                ..Default::default()
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        })
+        .unwrap();
+    };
+    let menu_item = |cx: &mut TestAppContext, ix: usize| {
+        cx.update_window(handle, |_, window, cx| window.within("popup-menu").click(ix, cx))
+            .unwrap()
+    };
+    let state = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let p = plot.read(cx);
+            (p.menu_at, p.pins.clone(), p.anchor)
+        })
+    };
+    let mouse_to = |cx: &mut TestAppContext, position| {
+        cx.update_window(handle, |_, window, cx| {
+            let moved = gpui_kit::MouseMoveEvent {
+                position,
+                ..Default::default()
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+        })
+        .unwrap();
+    };
+    let left_click = |cx: &mut TestAppContext, position| {
+        cx.update_window(handle, |_, window, cx| window.drag(position, position, cx))
+            .unwrap();
+    };
+    right_click(cx, at(5.2 / 11.0, 0.05)); // time 1005.2, far above the line
+    assert_eq!(state(cx), (Some(1005.0), Vec::new(), None));
+    mouse_to(cx, at(0.9, 0.5)); // the cursor stays on the right-clicked point while the menu is open
+    assert_eq!(state(cx).0, Some(1005.0));
+    menu_item(cx, 0); // Pin; closing the menu releases the cursor
+    assert_eq!(state(cx), (None, vec![1005.0], None));
+    right_click(cx, at(5.0 / 11.0, 0.5));
+    cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+        .unwrap();
+    assert_eq!(state(cx).0, None);
+
+    // Measures: start from a point, a left click fixes the end; colors in order, freed by Remove
+    use super::plot::Measure;
+    let measures = |cx: &mut TestAppContext| cx.update(|cx| plot.read(cx).measures.clone());
+    let m = |a: f64, b: f64, color: usize, shown: bool| Measure { a, b, color, shown };
+    right_click(cx, at(7.9 / 11.0, 0.5));
+    menu_item(cx, 1); // Measure from here
+    assert_eq!(state(cx), (None, vec![1005.0], Some(1008.0)));
+    left_click(cx, at(10.1 / 11.0, 0.3));
+    assert_eq!(state(cx).2, None);
+    assert_eq!(measures(cx), vec![m(1008.0, 1010.0, 0, true)]);
+    click(handle, cx, ("measure-shown", 0usize)); // hide it in the table
+    assert_eq!(measures(cx), vec![m(1008.0, 1010.0, 0, false)]);
+    let area = cx.update(|cx| plot.read(cx).area.get()); // the measures table took some width
+    let at = |fx: f32, fy: f32| gpui_kit::point(area.left() + area.size.width * fx, area.top() + area.size.height * fy);
+    right_click(cx, at(2.0 / 11.0, 0.5));
+    menu_item(cx, 1);
+    left_click(cx, at(4.0 / 11.0, 0.5));
+    assert_eq!(
+        measures(cx),
+        vec![m(1008.0, 1010.0, 0, false), m(1002.0, 1004.0, 1, true)]
+    );
+    click(handle, cx, ("measure-remove", 0usize));
+    right_click(cx, at(1.0 / 11.0, 0.5));
+    menu_item(cx, 1);
+    left_click(cx, at(3.0 / 11.0, 0.5));
+    assert_eq!(
+        measures(cx),
+        vec![m(1001.0, 1003.0, 0, true), m(1002.0, 1004.0, 1, true)]
+    ); // yellow again, first in the table
+
+    right_click(cx, at(5.0 / 11.0, 0.5));
+    menu_item(cx, 0); // Unpin
+    assert!(state(cx).1.is_empty());
+    assert_eq!(ranges(cx), [1000.0, 1011.0, -10.0, 210.0]); // right-clicks don't zoom
+
+    // Y fields that cut off points: the value range scrolls (no time zoom needed); Auto range ends it
+    let y_scroll = |cx: &mut TestAppContext| cx.update(|cx| plot.read(cx).y_scroll());
+    assert_eq!(y_scroll(cx), None);
+    cx.update_window(handle, |_, window, cx| {
+        window.click("y-max", cx);
+        window.press("secondary-a", cx);
+        window.input("100", cx);
+    })
+    .unwrap();
+    assert_eq!(ranges(cx), [1000.0, 1011.0, -10.0, 100.0]);
+    assert_eq!(y_scroll(cx), Some((-10.0, 100.0)));
+    let h = f32::from(cx.update(|cx| plot.read(cx).area.get()).size.height);
+    scroll(cx, 0.0, 0.1 * h);
+    let [_, _, sy0, sy1] = ranges(cx);
+    assert!(near(sy0, 1.0) && near(sy1, 111.0), "{sy0} {sy1}");
+    click(handle, cx, "auto-range");
+    assert_eq!(ranges(cx), [1000.0, 1011.0, -10.0, 210.0]);
+    assert_eq!(y_scroll(cx), None);
 }
 
 #[gpui_kit::test]
