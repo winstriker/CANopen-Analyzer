@@ -2,6 +2,9 @@
 //! The UI calls `poll` every millisecond and re-renders when it returns true.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -11,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bus::{CanBus, Frame, now};
 use crate::emulator::{EmulatedNode, Od};
+use crate::filter::FrameFilter;
 use crate::protocol::*;
 use crate::sdo::{SdoClient, SdoError};
 
@@ -343,6 +347,7 @@ pub struct Workspace {
     pub pdo_cyclic: Vec<PdoJobFile>,
     pub nmt: NmtForm,
     pub trace_filter: String,
+    pub log_filter: String,
 }
 
 impl Default for Workspace {
@@ -495,16 +500,37 @@ fn transfer(sdo: &SdoClient, r: &Request) -> (bool, String, Option<Vec<u8>>) {
     }
 }
 
-/// Trace filter tokens, uppercased, each with its value as a hex COB-ID if it parses as one.
-fn filter_tokens(filter: &str) -> Vec<(String, Option<u16>)> {
-    (filter.to_uppercase().split_whitespace())
-        .map(|t| (t.to_string(), u16::from_str_radix(t.trim_start_matches("0X"), 16).ok()))
-        .collect()
+/// Local date and time of a frame timestamp, "2026-12-08 21:04:05.123456".
+pub fn date_time(ts: f64) -> String {
+    jiff::Timestamp::from_nanosecond((ts * 1e9) as i128)
+        .map(|t| {
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S%.6f")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
-fn cob_matches(tokens: &[(String, Option<u16>)], cob_id: u16) -> bool {
-    let name = describe_cob_id(cob_id).to_uppercase();
-    (tokens.iter()).any(|(t, cob)| *cob == Some(cob_id) || name.contains(t.as_str()))
+/// A trace log line: time, direction, COB-ID, type, DLC, data (or "RTR").
+pub fn log_line(f: &Frame) -> String {
+    format!(
+        "{}  {}  {:03X}  {:<12}  {}  {}",
+        date_time(f.ts),
+        if f.rx { "Rx" } else { "Tx" },
+        f.cob_id,
+        describe_cob_id(f.cob_id),
+        f.data.len(),
+        if f.rtr { "RTR".into() } else { hex(&f.data) }
+    )
+}
+
+/// The frames that pass a filter, written to a file as they arrive (see `Session::start_trace_log`).
+pub struct TraceLog {
+    pub path: PathBuf,
+    filter: FrameFilter,
+    out: BufWriter<File>,
+    /// Frames written so far.
+    pub frames: u64,
 }
 
 /// Plot points of bytes `start..start + len` of received PDO frames, and a line describing the last frame.
@@ -581,6 +607,10 @@ pub struct Session {
     pub nmt: NmtForm,
     pub trace_filter: String,
     pub trace_paused: bool,
+    /// Filter for the next trace log.
+    pub log_filter: String,
+    /// Running trace log; it keeps going through pause, disconnect and workspace changes.
+    pub trace_log: Option<TraceLog>,
     /// Index into `PDO_PRESETS`, None = custom COB-ID.
     pub pdo_preset: Option<usize>,
     /// Next sequence step for the PDO form's pattern.
@@ -1162,27 +1192,60 @@ impl Session {
 
     // ------------------------------------------------------------ trace
 
-    /// Filter: COB-IDs in hex or name fragments ("185 705", "SDO", "PDO", ...); any token matches.
-    pub fn trace_matches(&self, f: &Frame) -> bool {
-        let tokens = filter_tokens(&self.trace_filter);
-        tokens.is_empty() || cob_matches(&tokens, f.cob_id)
+    /// Indexes into `trace` of the frames that pass `trace_filter` (syntax in `filter`), Err if it doesn't parse.
+    pub fn trace_rows(&self) -> Result<Vec<usize>, String> {
+        let filter = FrameFilter::parse(&self.trace_filter)?;
+        Ok((self.trace.iter().enumerate())
+            .filter(|(_, f)| filter.matches(f))
+            .map(|(i, _)| i)
+            .collect())
     }
 
-    /// Indexes into `trace` of the frames matching the filter. Parses the filter once and
-    /// matches each COB-ID once, so it's much cheaper than `trace_matches` per frame.
-    pub fn trace_rows(&self) -> Vec<usize> {
-        let tokens = filter_tokens(&self.trace_filter);
-        if tokens.is_empty() {
-            return (0..self.trace.len()).collect();
+    /// Starts writing the frames that pass `log_filter` to `path` (replacing the file), one line each,
+    /// until `stop_trace_log`. Replaces a running log.
+    // shortcut: one file, no size limit or rotation; roll over by size or day if logs get too big.
+    pub fn start_trace_log(&mut self, path: PathBuf) -> Result<(), String> {
+        let filter = FrameFilter::parse(&self.log_filter)?;
+        self.stop_trace_log();
+        let mut out = BufWriter::new(File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let header = format!(
+            "# CANopen trace started {}, filter: {}\n# time  dir  COB-ID  type  DLC  data\n",
+            date_time(now()),
+            if self.log_filter.trim().is_empty() {
+                "none"
+            } else {
+                self.log_filter.trim()
+            }
+        );
+        (out.write_all(header.as_bytes()).and_then(|()| out.flush()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        self.trace_log = Some(TraceLog {
+            path,
+            filter,
+            out,
+            frames: 0,
+        });
+        Ok(())
+    }
+
+    /// Stops the trace log, if one is running, and closes its file.
+    pub fn stop_trace_log(&mut self) {
+        if let Some(mut log) = self.trace_log.take() {
+            let _ = log.out.flush();
         }
-        let mut seen = [None::<bool>; 0x800];
-        (self.trace.iter().enumerate())
-            .filter(|(_, f)| match seen.get_mut(f.cob_id as usize) {
-                Some(m) => *m.get_or_insert_with(|| cob_matches(&tokens, f.cob_id)),
-                None => cob_matches(&tokens, f.cob_id),
-            })
-            .map(|(i, _)| i)
-            .collect()
+    }
+
+    /// Writes `line` + newline to the trace log (flushed if `flush`); on error stops it with a message.
+    fn log_write(&mut self, line: Option<&str>, flush: bool) {
+        let Some(log) = &mut self.trace_log else { return };
+        let mut r = line.map_or(Ok(()), |l| writeln!(log.out, "{l}"));
+        if flush && r.is_ok() {
+            r = log.out.flush();
+        }
+        if let Err(e) = r {
+            self.messages.push(format!("Trace log stopped: {e}"));
+            self.trace_log = None;
+        }
     }
 
     // ------------------------------------------------------------ polling
@@ -1198,12 +1261,18 @@ impl Session {
             (link.emulator.as_ref().and_then(|e| e.take_error())).map(|e| format!("Emulator bus error: {e}"));
         let errors: Vec<String> = bus_error.into_iter().chain(emu_error).collect();
         let changed = !results.is_empty() || !frames.is_empty() || !errors.is_empty() || !ticks.is_empty();
+        for e in &errors {
+            self.log_write(Some(&format!("# {} {e}", date_time(now()))), false);
+        }
         self.messages.extend(errors);
         for done in results {
             self.on_done(done);
         }
         for f in frames {
             self.on_frame(f);
+        }
+        if changed {
+            self.log_write(None, true); // a crash or power cut loses at most this poll's lines
         }
         for t in ticks {
             self.on_tick(t);
@@ -1307,6 +1376,12 @@ impl Session {
             let code = u16::from_le_bytes([f.data[0], f.data[1]]);
             self.nodes.entry((cob - EMCY) as u8).or_default().emcy = Some((f.ts, code, f.data[2]));
         }
+        if let Some(log) = &mut self.trace_log
+            && log.filter.matches(&f)
+        {
+            log.frames += 1;
+            self.log_write(Some(&log_line(&f)), false);
+        }
         if !self.trace_paused {
             self.trace.push_back(f);
             if self.trace.len() > TRACE_LIMIT {
@@ -1349,6 +1424,7 @@ impl Session {
                 .collect(),
             nmt: self.nmt.clone(),
             trace_filter: self.trace_filter.clone(),
+            log_filter: self.log_filter.clone(),
         }
     }
 
@@ -1366,6 +1442,7 @@ impl Session {
         self.nmt = ws.nmt;
         self.nmt.node = clamp(self.nmt.node);
         self.trace_filter = ws.trace_filter;
+        self.log_filter = ws.log_filter;
         self.pdo_preset = None; // keep the COB-ID from the file
         self.sdo_jobs.clear();
         for j in ws.sdo_cyclic {
@@ -1399,6 +1476,7 @@ impl Session {
         let nodes = (self.sdo.node, self.pdo.node, self.nmt.node);
         *self = Self {
             conn: std::mem::take(&mut self.conn),
+            trace_log: self.trace_log.take(),
             ..Self::new()
         };
         (self.sdo.node, self.pdo.node, self.nmt.node) = nodes;

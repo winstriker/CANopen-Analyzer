@@ -367,21 +367,28 @@ fn session_end_to_end() {
     s.remove_pdo_job(id);
     assert_eq!(s.pdo_jobs.iter().map(|j| j.cob).collect::<Vec<_>>(), [0x303]);
 
-    // Trace filter by COB-ID or name; pause stops recording
+    // Trace filter (full syntax tested in `filter`); pause stops recording
+    let rows = |s: &Session| {
+        s.trace_rows()
+            .unwrap()
+            .into_iter()
+            .map(|i| s.trace[i].clone())
+            .collect::<Vec<_>>()
+    };
     s.trace_filter = "183".into();
-    assert!(s.trace.iter().any(|f| s.trace_matches(f)) && !s.trace.iter().all(|f| s.trace_matches(f)));
+    assert!(!rows(&s).is_empty() && rows(&s).iter().all(|f| f.cob_id == 0x183));
     s.trace_filter = "nmt sync".into();
     assert!(
-        s.trace
+        rows(&s)
             .iter()
-            .filter(|f| s.trace_matches(f))
             .all(|f| f.cob_id == 0 || f.cob_id == 0x80 || f.cob_id >= 0x700)
     );
-    for filter in ["", "183", "nmt sync", "0x203 sdo", "pdo"] {
-        s.trace_filter = filter.into();
-        let slow: Vec<usize> = (0..s.trace.len()).filter(|&i| s.trace_matches(&s.trace[i])).collect();
-        assert_eq!(s.trace_rows(), slow, "{filter:?}");
-    }
+    s.trace_filter = "tx 303".into();
+    assert!(!rows(&s).is_empty() && rows(&s).iter().all(|f| !f.rx && f.cob_id == 0x303));
+    s.trace_filter = "node:".into();
+    assert!(s.trace_rows().is_err());
+    s.trace_filter.clear();
+    assert_eq!(s.trace_rows().unwrap().len(), s.trace.len());
     s.trace_paused = true;
     pump(&mut s, |_| false, 0.05);
     let len = s.trace.len();
@@ -401,6 +408,41 @@ fn session_end_to_end() {
     s.new_workspace();
     assert!(s.sdo_jobs.is_empty() && s.pdo_jobs.is_empty() && s.trace.is_empty());
     assert_eq!((s.sdo.node, s.pdo.node, s.pdo.cob.as_str()), (3, 3, "0x203"));
+}
+
+#[test]
+fn trace_log_to_file() {
+    let mut s = Session::new();
+    s.conn.channel = unique("log");
+    s.conn.emulator = false;
+    let path = std::env::temp_dir().join(format!("{}.log", unique("trace-log")));
+    s.log_filter = "node:".into();
+    assert!(s.start_trace_log(path.clone()).is_err() && s.trace_log.is_none() && !path.exists());
+    s.log_filter = "rx 185 -data:FF".into();
+    s.start_trace_log(path.clone()).unwrap();
+    s.connect().unwrap();
+    s.trace_paused = true; // pausing the trace doesn't pause the log
+    let other = CanBus::open("virtual", &s.conn.channel, 0).unwrap();
+    other.send(0x185, &[1, 2], false).unwrap();
+    other.send(0x185, &[0xFF], false).unwrap(); // hidden by -data:FF
+    other.send(0x186, &[3], false).unwrap(); // not 185
+    other.send(0x185, &[], true).unwrap();
+    (s.pdo.cob, s.pdo.data) = ("0x185".into(), "09".into());
+    s.send_pdo().unwrap(); // Tx: not rx
+    assert!(pump(&mut s, |s| s.rx_count == 4 && s.tx_count == 1, 2.0));
+    assert_eq!(s.trace_log.as_ref().unwrap().frames, 2);
+    s.new_workspace(); // disconnects; the log keeps going
+    assert!(s.trace_log.is_some());
+    s.stop_trace_log();
+    assert!(s.trace_log.is_none());
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].starts_with("# CANopen trace started ") && lines[0].ends_with(", filter: rx 185 -data:FF"));
+    assert_eq!(lines.len(), 4, "{text}");
+    assert!(lines[2].ends_with("  Rx  185  TPDO1 (5)     2  01 02"), "{}", lines[2]);
+    assert!(lines[3].ends_with("  Rx  185  TPDO1 (5)     0  RTR"), "{}", lines[3]);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -497,17 +539,12 @@ fn trace_timing() {
         rx: true,
         rtr: false,
     }));
-    s.trace_filter = "185 SDO".into();
+    s.trace_filter = "185 SDO rx -data:0102".into();
     let reps = 50;
     let t = Instant::now();
     let mut n = 0;
     for _ in 0..reps {
-        n = s.trace.iter().filter(|f| s.trace_matches(f)).count();
-    }
-    println!("trace_matches x5000: {:?} per render ({n} rows)", t.elapsed() / reps);
-    let t = Instant::now();
-    for _ in 0..reps {
-        n = s.trace_rows().len();
+        n = s.trace_rows().unwrap().len();
     }
     println!("trace_rows x5000: {:?} per render ({n} rows)", t.elapsed() / reps);
 

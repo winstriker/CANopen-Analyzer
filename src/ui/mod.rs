@@ -142,6 +142,7 @@ enum F {
     NmtNode,
     SyncPeriod,
     TraceFilter,
+    LogFilter,
     OdValue,
     // The cyclic job dialog's inputs for the page's form fields (one input can't render in two places)
     JobSdoNode,
@@ -300,9 +301,14 @@ fn bindings() -> Vec<(&'static str, Get, Set)> {
             },
         ),
         (
-            "Filter: 185 705 SDO PDO…",
+            "Filter: 185 sdo node:5 rx -sync…",
             |s| s.trace_filter.clone(),
             |s, v| s.trace_filter = v.into(),
+        ),
+        (
+            "Log filter (all frames)",
+            |s| s.log_filter.clone(),
+            |s, v| s.log_filter = v.into(),
         ),
         ("New value", |s| s.od_value.clone(), |s, v| s.od_value = v.into()),
     ];

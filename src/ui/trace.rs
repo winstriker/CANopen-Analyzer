@@ -1,7 +1,9 @@
+use canopen_transceiver::filter::{FILTER_HELP, FrameFilter};
 use canopen_transceiver::protocol::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{IconName, Sizable, h_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::widgets::*;
@@ -9,7 +11,16 @@ use super::{F, Main, clock};
 
 impl Main {
     pub(super) fn trace(&mut self, cx: &Context<Self>) -> impl IntoElement {
-        self.trace_rows = self.s.trace_rows();
+        let filter_error = match self.s.trace_rows() {
+            Ok(rows) => {
+                self.trace_rows = rows;
+                None
+            }
+            Err(e) => {
+                self.trace_rows.clear();
+                Some(e)
+            }
+        };
         if self.autoscroll && !self.trace_rows.is_empty() {
             self.trace_scroll
                 .scroll_to_item(self.trace_rows.len() - 1, ScrollStrategy::Top);
@@ -51,7 +62,19 @@ impl Main {
                 (cells, tone)
             },
         );
-        let s = &self.s;
+        let (s, theme) = (&self.s, cx.theme());
+        let small = |color: Hsla, s: String| div().text_xs().text_color(color).whitespace_nowrap().child(s);
+        let count = match filter_error {
+            Some(e) => small(theme.danger, e),
+            None => small(
+                theme.muted_foreground,
+                format!("{} / {}", self.trace_rows.len(), s.trace.len()),
+            ),
+        };
+        let log = s.trace_log.as_ref().map(|l| {
+            let name = l.path.file_name().unwrap_or_default().to_string_lossy();
+            (format!("{name} · {} frames", l.frames), l.path.display().to_string())
+        });
         card(
             "Trace",
             h_flex()
@@ -59,10 +82,18 @@ impl Main {
                 .child(
                     self.input(F::TraceFilter)
                         .xsmall()
-                        .w(px(220.))
-                        .prefix(gpui_kit::component::Icon::new(IconName::Search).xsmall())
+                        .w(px(240.))
+                        .prefix(Icon::new(IconName::Search).xsmall())
                         .cleanable(true),
                 )
+                .child(
+                    Button::new("filter-help")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Info)
+                        .tooltip(FILTER_HELP),
+                )
+                .child(count)
                 .child(
                     Switch::new("pause")
                         .small()
@@ -92,10 +123,57 @@ impl Main {
                             m.s.trace.clear();
                             cx.notify()
                         })),
-                ),
+                )
+                .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
+                .child(
+                    self.input(F::LogFilter)
+                        .xsmall()
+                        .w(px(200.))
+                        .prefix(Icon::new(IconName::FileText).xsmall())
+                        .disabled(log.is_some()),
+                )
+                .when_some(log.as_ref(), |d, (status, _)| {
+                    d.child(small(theme.muted_foreground, status.clone()))
+                })
+                .child(match log {
+                    Some((_, path)) => Button::new("trace-log")
+                        .xsmall()
+                        .danger()
+                        .label("Stop log")
+                        .tooltip(path)
+                        .on_click(cx.listener(|m, _, _, cx| {
+                            m.s.stop_trace_log();
+                            cx.notify()
+                        })),
+                    None => Button::new("trace-log")
+                        .xsmall()
+                        .outline()
+                        .label("Log to file…")
+                        .tooltip("Write the frames that pass the log filter to a file")
+                        .on_click(cx.listener(|m, _, window, cx| m.start_trace_log(window, cx))),
+                }),
             rows,
             cx,
         )
         .size_full()
+    }
+
+    /// Asks where to save, then starts the trace log there.
+    fn start_trace_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = FrameFilter::parse(&self.s.log_filter) {
+            return self.report(Err(e), window, cx); // say so before asking for a file
+        }
+        let dir = dirs::document_dir().unwrap_or_default();
+        let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+        let name = format!("trace-{}.log", now.strftime("%Y%m%d-%H%M%S"));
+        let path = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else { return };
+            let _ = Self::in_window(&this, cx, |m, window, cx| {
+                let r = m.s.start_trace_log(path);
+                m.report(r, window, cx)
+            });
+        })
+        .detach();
     }
 }
