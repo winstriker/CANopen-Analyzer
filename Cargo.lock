@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "canopen-transceiver"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "dirs 7.0.0",
  "embed-resource",
