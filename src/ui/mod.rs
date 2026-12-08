@@ -401,8 +401,8 @@ impl Main {
             m.save_autosave();
             async {}
         }));
-        // shortcut: cyclic frames are timed by this UI-thread timer (like the Python version's QTimers), so they
-        // jitter while a frame renders; move `Session::poll` to its own thread if sub-ms periods must hold.
+        // Drains frames and results into the view. Cyclic jobs don't depend on it: they're timed on the session's
+        // ticker thread, so a blocked UI thread (window drag on macOS) only delays the display.
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(1)).await;

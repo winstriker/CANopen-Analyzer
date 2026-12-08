@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,9 @@ use crate::bus::{CanBus, Frame, now};
 use crate::emulator::{EmulatedNode, Od};
 use crate::protocol::*;
 use crate::sdo::{SdoClient, SdoError};
+
+mod ticker;
+use ticker::{Event, Job, Key, Ticker};
 
 /// Frames kept in the trace (oldest dropped).
 pub const TRACE_LIMIT: usize = 5000;
@@ -372,8 +376,6 @@ pub struct SdoJob {
     pub ok: bool,
     /// (Unix time, value) for the plot, oldest first, at most `PLOT_HISTORY`.
     pub samples: VecDeque<(f64, f64)>,
-    busy: bool, // queued or in flight: due ticks are skipped until it completes
-    next: Instant,
 }
 
 impl SdoJob {
@@ -395,7 +397,6 @@ pub struct PdoJob {
     pub count: u64,
     /// (Unix time, data) of the frames sent, for the plot, oldest first, at most `PLOT_HISTORY`.
     pub history: VecDeque<(f64, Vec<u8>)>,
-    next: Instant,
 }
 
 /// Last received frame of one PDO COB-ID.
@@ -433,6 +434,7 @@ pub struct LogEntry {
     pub ok: bool,
 }
 
+#[derive(Clone)]
 struct Request {
     job: Option<u64>, // None = one-shot from the form
     op: Op,
@@ -441,6 +443,8 @@ struct Request {
     sub: u8,
     dtype: DataType,
     payload: Vec<u8>,
+    /// Cyclic: set while queued or in flight, cleared by the worker when done.
+    busy: Option<Arc<AtomicBool>>,
 }
 
 struct Done {
@@ -460,6 +464,9 @@ struct Link {
     results: Receiver<Done>,
     slave: Option<EmulatedNode>,
     emulator: Option<EmulatedNode>,
+    /// Times the cyclic jobs; `ticks` are its reports.
+    ticker: Ticker,
+    ticks: Receiver<Event>,
 }
 
 impl Drop for Link {
@@ -530,21 +537,22 @@ pub fn pdo_points(
     Ok((points.into_iter().flatten().collect(), info))
 }
 
-/// When something started now with this period is first due.
-fn due_after(period_ms: u64) -> Instant {
-    Instant::now() + Duration::from_millis(period_ms)
-}
-
-/// Starts or stops job `$id` (0 = all) of `$session.$jobs` (`SdoJob`s or `PdoJob`s), first due one
-/// period from now. Starting needs a connection.
+/// Starts or stops job `$id` (0 = all) of `$session.$jobs` (`SdoJob`s or `PdoJob`s, timer `$key`), first due
+/// one period from now. Starting needs a connection.
 macro_rules! start_stop {
-    ($session:expr, $jobs:ident, $id:expr, $on:expr) => {{
+    ($session:expr, $jobs:ident, $key:path, $id:expr, $on:expr) => {{
         let (s, id, on) = ($session, $id, $on);
         if on && !s.is_connected() {
             return Err(NOT_CONNECTED.into());
         }
-        for j in s.$jobs.iter_mut().filter(|j| j.id == id || id == 0) {
-            (j.active, j.next) = (on, due_after(j.period_ms));
+        let ids: Vec<u64> = (s.$jobs.iter_mut().filter(|j| j.id == id || id == 0))
+            .map(|j| {
+                j.active = on;
+                j.id
+            })
+            .collect();
+        for id in ids {
+            s.retime($key(id));
         }
         Ok(())
     }};
@@ -600,7 +608,6 @@ pub struct Session {
     pub od_value: String,
     /// Problems found while polling (a cyclic send failed...), for the UI to show and clear.
     pub messages: Vec<String>,
-    next_sync: Option<Instant>,
     next_id: u64,
     link: Option<Link>,
 }
@@ -652,6 +659,7 @@ impl Session {
         let link = (|| -> Result<Link, String> {
             let bus = open()?;
             let (results_tx, results) = channel();
+            let (ticker, ticks) = Ticker::start(bus.clone());
             let mut link = Link {
                 bus: bus.clone(),
                 rx: bus.subscribe(),
@@ -660,6 +668,8 @@ impl Session {
                 results,
                 slave: None,
                 emulator: None,
+                ticker,
+                ticks,
             };
             if c.mode == Mode::Slave {
                 link.slave = Some(EmulatedNode::start(bus, c.slave_node)?);
@@ -675,6 +685,9 @@ impl Session {
                         break;
                     }
                     let (ok, text, raw) = transfer(&worker_sdo, &req);
+                    if let Some(busy) = &req.busy {
+                        busy.store(false, Ordering::Relaxed);
+                    }
                     if results_tx
                         .send(Done {
                             req,
@@ -705,7 +718,6 @@ impl Session {
     pub fn disconnect(&mut self) {
         for j in &mut self.sdo_jobs {
             j.active = false;
-            j.busy = false;
         }
         for j in &mut self.pdo_jobs {
             j.active = false;
@@ -775,6 +787,7 @@ impl Session {
             sub,
             dtype: self.sdo.dtype,
             payload,
+            busy: None,
         })
     }
 
@@ -809,7 +822,7 @@ impl Session {
         payload: Vec<u8>,
         period_ms: u64,
     ) {
-        let (id, period_ms, next) = self.new_job(period_ms);
+        let (id, period_ms) = self.new_job(period_ms);
         self.sdo_jobs.push(SdoJob {
             id,
             op,
@@ -825,9 +838,8 @@ impl Session {
             result: String::new(),
             ok: true,
             samples: VecDeque::new(),
-            busy: false,
-            next,
         });
+        self.retime(Key::Sdo(id));
     }
 
     /// Loads cyclic SDO `id` into the form for editing (the form is restored by `end_job_edit`); its op, or
@@ -913,13 +925,10 @@ impl Session {
         let at = (self.sdo_jobs.iter().position(|j| j.id == id)).ok_or("This cyclic SDO was removed")?;
         self.add_sdo_job(op)?;
         let new = self.sdo_jobs.pop().expect("just added");
-        let old = &self.sdo_jobs[at];
-        self.sdo_jobs[at] = SdoJob {
-            id,
-            active: old.active,
-            busy: old.busy,
-            ..new
-        };
+        let (active, new_id) = (self.sdo_jobs[at].active, new.id);
+        self.sdo_jobs[at] = SdoJob { id, active, ..new };
+        self.retime(Key::Sdo(new_id));
+        self.retime(Key::Sdo(id));
         Ok(())
     }
 
@@ -928,26 +937,65 @@ impl Session {
         let at = (self.pdo_jobs.iter().position(|j| j.id == id)).ok_or("This cyclic PDO was removed")?;
         self.add_pdo_job()?;
         let new = self.pdo_jobs.pop().expect("just added");
-        let active = self.pdo_jobs[at].active;
+        let (active, new_id) = (self.pdo_jobs[at].active, new.id);
         self.pdo_jobs[at] = PdoJob { id, active, ..new };
+        self.retime(Key::Pdo(new_id));
+        self.retime(Key::Pdo(id));
         Ok(())
     }
 
-    /// Id, period (at least 1 ms) and first due time of a new cyclic job.
-    fn new_job(&mut self, period_ms: u64) -> (u64, u64, Instant) {
+    /// Id and period (at least 1 ms) of a new cyclic job.
+    fn new_job(&mut self, period_ms: u64) -> (u64, u64) {
         self.next_id += 1;
-        let period_ms = period_ms.max(1);
-        (self.next_id, period_ms, due_after(period_ms))
+        (self.next_id, period_ms.max(1))
+    }
+
+    /// (Re)starts the timer of a cyclic job or SYNC, first due one period from now, or stops it if the job is
+    /// gone or off.
+    fn retime(&self, key: Key) {
+        let Some(link) = &self.link else { return };
+        let job = match key {
+            Key::Pdo(id) => (self.pdo_jobs.iter().find(|j| j.id == id && j.active)).map(|j| {
+                let job = Job::Pdo {
+                    cob: j.cob,
+                    data: j.data.clone(),
+                    pattern: j.pattern.clone(),
+                    count: j.count,
+                };
+                (j.period_ms, job)
+            }),
+            Key::Sdo(id) => (self.sdo_jobs.iter().find(|j| j.id == id && j.active))
+                .zip(link.requests.clone())
+                .map(|(j, requests)| {
+                    let req = Request {
+                        job: Some(j.id),
+                        op: j.op,
+                        node: j.node,
+                        index: j.index,
+                        sub: j.sub,
+                        dtype: j.dtype,
+                        payload: j.payload.clone(),
+                        busy: None,
+                    };
+                    (j.period_ms, Job::Sdo { req, requests })
+                }),
+            Key::Sync => self.sync_on.then_some((self.nmt.sync_period_ms, Job::Sync)),
+        };
+        match job {
+            Some((period_ms, job)) => link.ticker.start_job(key, period_ms, job),
+            None => link.ticker.stop(key),
+        }
     }
 
     /// Starts or stops a job; `id` 0 = every job.
     pub fn set_sdo_job(&mut self, id: u64, on: bool) -> Result<(), String> {
-        start_stop!(self, sdo_jobs, id, on)
+        start_stop!(self, sdo_jobs, Key::Sdo, id, on)
     }
 
     /// Removes a job; a transfer in flight for it is discarded.
     pub fn remove_sdo_job(&mut self, id: u64) {
         self.sdo_jobs.retain(|j| j.id != id);
+        self.retime(Key::Sdo(id));
     }
 
     /// Clears a job's plot samples.
@@ -1021,7 +1069,7 @@ impl Session {
 
     fn push_pdo_job(&mut self, cob: u16, data: Vec<u8>, period_ms: u64, pattern: PdoPattern) -> Result<(), String> {
         pattern.frame(&data, 0)?;
-        let (id, period_ms, next) = self.new_job(period_ms);
+        let (id, period_ms) = self.new_job(period_ms);
         self.pdo_jobs.push(PdoJob {
             id,
             cob,
@@ -1031,8 +1079,8 @@ impl Session {
             active: self.is_connected(),
             count: 0,
             history: VecDeque::new(),
-            next,
         });
+        self.retime(Key::Pdo(id));
         Ok(())
     }
 
@@ -1045,12 +1093,13 @@ impl Session {
 
     /// Starts or stops a cyclic PDO; `id` 0 = every job.
     pub fn set_pdo_job(&mut self, id: u64, on: bool) -> Result<(), String> {
-        start_stop!(self, pdo_jobs, id, on)
+        start_stop!(self, pdo_jobs, Key::Pdo, id, on)
     }
 
     /// Removes a cyclic PDO.
     pub fn remove_pdo_job(&mut self, id: u64) {
         self.pdo_jobs.retain(|j| j.id != id);
+        self.retime(Key::Pdo(id));
     }
 
     /// Forgets received PDOs.
@@ -1077,7 +1126,7 @@ impl Session {
             return Err(NOT_CONNECTED.into());
         }
         self.sync_on = on;
-        self.next_sync = Some(due_after(self.nmt.sync_period_ms.max(1)));
+        self.retime(Key::Sync);
         Ok(())
     }
 
@@ -1143,12 +1192,12 @@ impl Session {
         let Some(link) = &self.link else { return false };
         let results: Vec<Done> = link.results.try_iter().collect();
         let frames: Vec<Frame> = link.rx.try_iter().collect();
-        let (bus, requests) = (link.bus.clone(), link.requests.clone());
+        let ticks: Vec<Event> = link.ticks.try_iter().collect();
         let bus_error = link.bus.take_error().map(|e| format!("Bus error: {e}"));
         let emu_error =
             (link.emulator.as_ref().and_then(|e| e.take_error())).map(|e| format!("Emulator bus error: {e}"));
         let errors: Vec<String> = bus_error.into_iter().chain(emu_error).collect();
-        let mut changed = !results.is_empty() || !frames.is_empty() || !errors.is_empty();
+        let changed = !results.is_empty() || !frames.is_empty() || !errors.is_empty() || !ticks.is_empty();
         self.messages.extend(errors);
         for done in results {
             self.on_done(done);
@@ -1156,74 +1205,43 @@ impl Session {
         for f in frames {
             self.on_frame(f);
         }
+        for t in ticks {
+            self.on_tick(t);
+        }
+        changed
+    }
 
-        let now = Instant::now();
-        let due = |next: &mut Instant, period: u64| {
-            if now < *next {
-                return false;
-            }
-            *next += Duration::from_millis(period);
-            if *next <= now {
-                *next = now + Duration::from_millis(period); // fell behind: don't burst
-            }
-            true
-        };
-        for j in self.pdo_jobs.iter_mut().filter(|j| j.active) {
-            if due(&mut j.next, j.period_ms) {
-                changed = true;
-                let sent = (j.pattern.frame(&j.data, j.count * j.period_ms))
-                    .and_then(|data| bus.send(j.cob, &data, false).map(|()| data));
-                match sent {
-                    Ok(data) => {
-                        j.count += 1;
-                        j.history.push_back((crate::bus::now(), data));
-                        if j.history.len() > PLOT_HISTORY {
-                            j.history.pop_front();
-                        }
-                    }
-                    Err(e) => {
-                        j.active = false;
-                        self.messages.push(format!("PDO 0x{:03X} stopped: {e}", j.cob));
+    /// A report from the ticker thread: a cyclic PDO went out, or a job stopped on an error.
+    fn on_tick(&mut self, t: Event) {
+        match t {
+            Event::Sent(id, ts, data) => {
+                // `active`: skip frames sent before a stop or edit that got here after it
+                if let Some(j) = self.pdo_jobs.iter_mut().find(|j| j.id == id && j.active) {
+                    j.count += 1;
+                    j.history.push_back((ts, data));
+                    if j.history.len() > PLOT_HISTORY {
+                        j.history.pop_front();
                     }
                 }
             }
-        }
-        if let Some(requests) = requests {
-            for j in self.sdo_jobs.iter_mut().filter(|j| j.active) {
-                if due(&mut j.next, j.period_ms) && !j.busy {
-                    let (op, node, index, sub, dtype, payload) =
-                        (j.op, j.node, j.index, j.sub, j.dtype, j.payload.clone());
-                    let sent = requests.send(Request {
-                        job: Some(j.id),
-                        op,
-                        node,
-                        index,
-                        sub,
-                        dtype,
-                        payload,
-                    });
-                    j.busy = sent.is_ok();
-                    if sent.is_err() {
-                        changed = true;
-                        j.active = false;
-                        self.messages.push(format!(
-                            "SDO {:04X}:{:02X} stopped: {SDO_WORKER_STOPPED}",
-                            j.index, j.sub
-                        ));
-                    }
+            Event::Stopped(Key::Pdo(id), e) => {
+                if let Some(j) = self.pdo_jobs.iter_mut().find(|j| j.id == id) {
+                    j.active = false;
+                    self.messages.push(format!("PDO 0x{:03X} stopped: {e}", j.cob));
                 }
             }
-        }
-        if let (true, Some(next)) = (self.sync_on, self.next_sync.as_mut())
-            && due(next, self.nmt.sync_period_ms.max(1))
-        {
-            changed = true;
-            if let Err(e) = bus.send(SYNC, &[], false) {
+            Event::Stopped(Key::Sdo(id), e) => {
+                if let Some(j) = self.sdo_jobs.iter_mut().find(|j| j.id == id) {
+                    j.active = false;
+                    self.messages
+                        .push(format!("SDO {:04X}:{:02X} stopped: {e}", j.index, j.sub));
+                }
+            }
+            Event::Stopped(Key::Sync, e) => {
                 self.sync_on = false;
                 self.messages.push(format!("SYNC stopped: {e}"));
             }
         }
-        changed
     }
 
     fn on_done(&mut self, d: Done) {
@@ -1246,7 +1264,6 @@ impl Session {
         let Some(j) = self.sdo_jobs.iter_mut().find(|j| j.id == id) else {
             return;
         }; // removed while in flight
-        j.busy = false;
         j.count += 1;
         j.updated = Some(d.ts);
         j.result = d.text;
@@ -1476,8 +1493,7 @@ mod tests {
         s.add_sdo_job(Op::Read).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         assert!(s.poll());
-        let j = &s.sdo_jobs[0];
-        assert!(!j.active && !j.busy);
+        assert!(!s.sdo_jobs[0].active);
         assert_eq!(s.messages, [format!("SDO 1008:00 stopped: {SDO_WORKER_STOPPED}")]);
     }
 
@@ -1500,8 +1516,37 @@ mod tests {
         assert!(s.pdo_jobs.iter().all(|j| j.active) && s.sdo_jobs[0].active);
         s.set_pdo_job(a, false).unwrap(); // stopping works by id too and needs no connection check
         assert_eq!(s.pdo_jobs.iter().map(|j| j.active).collect::<Vec<_>>(), [false, true]);
-        let due = s.pdo_jobs[1].next.duration_since(Instant::now());
-        assert!(due <= Duration::from_millis(s.pdo.period_ms));
+    }
+
+    #[test]
+    fn cyclic_jobs_keep_time_without_poll() {
+        // The UI thread can stall (macOS blocks it while a window is dragged): jobs run on their own thread
+        let mut s = Session::new();
+        s.conn.channel = "session-ticker".into();
+        s.conn.emulator = false;
+        s.connect().unwrap();
+        s.pdo.period_ms = 2;
+        s.add_pdo_job().unwrap();
+        s.nmt.sync_period_ms = 2;
+        s.set_sync(true).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(s.poll());
+        let syncs = s.trace.iter().filter(|f| f.cob_id == SYNC).count();
+        let (count, plotted) = (s.pdo_jobs[0].count, s.pdo_jobs[0].history.len());
+        assert!(
+            count >= 50 && plotted as u64 == count && syncs >= 50,
+            "{count} PDOs, {syncs} SYNCs"
+        );
+        // Stopped jobs send nothing more
+        s.set_pdo_job(0, false).unwrap();
+        s.set_sync(false).unwrap();
+        s.poll();
+        std::thread::sleep(Duration::from_millis(20));
+        s.poll();
+        let tx = s.tx_count;
+        std::thread::sleep(Duration::from_millis(20));
+        s.poll();
+        assert_eq!(s.tx_count, tx);
     }
 
     #[test]
