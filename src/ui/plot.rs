@@ -11,7 +11,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::widgets::{FieldEditor, field_pickers};
+use super::widgets::{FieldEditor, field_pickers, labeled};
 use super::{Main, PlotTarget, clock};
 
 pub struct PlotView {
@@ -26,9 +26,13 @@ pub struct PlotView {
     frozen: Option<Frozen>,
     /// Vertical scale; an empty field means automatic
     pub(super) y_min: Entity<InputState>,
-    y_max: Entity<InputState>,
+    pub(super) y_max: Entity<InputState>,
     /// Time range picked with a drag selection; None = all data
     zoom: Option<(f64, f64)>,
+    /// Value range picked with a drag selection; wins over the Y fields until Reset zoom
+    y_zoom: Option<(f64, f64)>,
+    /// Automatic value range of the last frame, for Auto range
+    auto_y: (f64, f64),
     /// Ranges drawn in the last frame ([x0, x1, y0, y1]) and where the plot area was, to map a drag to data
     pub(super) ranges: [f64; 4],
     pub(super) area: Rc<Cell<Bounds<Pixels>>>,
@@ -85,12 +89,19 @@ impl PlotView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let y_min = cx.new(|cx| InputState::new(window, cx).placeholder("Y min"));
-        let y_max = cx.new(|cx| InputState::new(window, cx).placeholder("Y max"));
+        let y_min = cx.new(|cx| InputState::new(window, cx).placeholder("Auto"));
+        let y_max = cx.new(|cx| InputState::new(window, cx).placeholder("Auto"));
+        // Typing a bound drops a dragged value range so the typed one shows
+        let typed = |p: &mut Self, _: Entity<InputState>, e: &InputEvent, cx: &mut Context<Self>| {
+            if matches!(e, InputEvent::Change) {
+                p.y_zoom = None;
+            }
+            cx.notify()
+        };
         let _subs = vec![
             cx.observe(&main, |_, _, cx| cx.notify()),
-            cx.subscribe(&y_min, |_, _, _: &InputEvent, cx| cx.notify()),
-            cx.subscribe(&y_max, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&y_min, typed),
+            cx.subscribe(&y_max, typed),
         ];
         PlotView {
             main,
@@ -103,6 +114,8 @@ impl PlotView {
             y_min,
             y_max,
             zoom: None,
+            y_zoom: None,
+            auto_y: (0.0, 1.0),
             ranges: [0.0, 1.0, 0.0, 1.0],
             area: Rc::new(Cell::new(Bounds::default())),
             drag: None,
@@ -130,17 +143,26 @@ impl PlotView {
         cx.notify();
     }
 
-    /// Back to automatic scaling on both axes.
-    fn reset_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Drop the drag zoom: all data in time, values from the Y fields (automatic where empty).
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
         self.zoom = None;
-        for f in [&self.y_min, &self.y_max] {
-            f.update(cx, |f, cx| f.set_value("", window, cx));
+        self.y_zoom = None;
+        cx.notify();
+    }
+
+    /// Fill the Y fields with a range that shows every point in the visible time range.
+    fn auto_range(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (lo, hi) = self.auto_y;
+        self.y_zoom = None;
+        let decimals = (-((hi - lo) / 1000.0).log10().floor()).max(0.0) as usize;
+        for (f, v) in [(&self.y_min, lo), (&self.y_max, hi)] {
+            f.update(cx, |f, cx| f.set_value(format!("{v:.decimals$}"), window, cx));
         }
         cx.notify();
     }
 
     /// Mouse released: zoom into the selected rectangle (time only if it's a flat horizontal strip).
-    fn finish_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
         let Some((a, b)) = self.drag.take() else { return };
         cx.notify();
         let area = self.area.get();
@@ -159,11 +181,7 @@ impl PlotView {
         let fy = |py: f32| y1 - (y1 - y0) * (py / h) as f64;
         self.zoom = Some((fx(ax.min(bx)), fx(ax.max(bx))));
         if (ay - by).abs() >= 4.0 {
-            let (lo, hi) = (fy(ay.max(by)), fy(ay.min(by)));
-            let decimals = (-((hi - lo) / 1000.0).log10().floor()).max(0.0) as usize;
-            for (f, v) in [(&self.y_min, lo), (&self.y_max, hi)] {
-                f.update(cx, |f, cx| f.set_value(format!("{v:.decimals$}"), window, cx));
-            }
+            self.y_zoom = Some((fy(ay.max(by)), fy(ay.min(by))));
         }
     }
 }
@@ -212,7 +230,12 @@ impl Render for PlotView {
             }
         };
         let y_field = |f: &Entity<InputState>| f.read(cx).value().trim().parse::<f64>().ok().filter(|v| v.is_finite());
-        let manual_y = (y_field(&self.y_min), y_field(&self.y_max));
+        let manual_y = match self.y_zoom {
+            Some((lo, hi)) => (Some(lo), Some(hi)),
+            None => (y_field(&self.y_min), y_field(&self.y_max)),
+        };
+        let auto = plot_ranges(&points, self.zoom, (None, None));
+        self.auto_y = (auto[2], auto[3]);
         self.ranges = plot_ranges(&points, self.zoom, manual_y);
         let theme = cx.theme();
         let controls = match self.target {
@@ -224,7 +247,7 @@ impl Render for PlotView {
             )),
         };
         let target = self.target;
-        let zoomed = self.zoom.is_some() || manual_y != (None, None);
+        let zoomed = self.zoom.is_some() || self.y_zoom.is_some();
         let style = ChartStyle {
             line: theme.chart_1,
             grid: theme.border,
@@ -237,7 +260,30 @@ impl Render for PlotView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_sm()
-            .children(controls)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_end()
+                    .children(controls)
+                    .child(div().flex_1())
+                    .child(labeled(
+                        "Y min",
+                        Input::new(&self.y_min).id("y-min").small().w(px(80.)),
+                        cx,
+                    ))
+                    .child(labeled(
+                        "Y max",
+                        Input::new(&self.y_max).id("y-max").small().w(px(80.)),
+                        cx,
+                    ))
+                    .child(
+                        Button::new("auto-range")
+                            .small()
+                            .outline()
+                            .label("Auto range")
+                            .on_click(cx.listener(|p, _, window, cx| p.auto_range(window, cx))),
+                    ),
+            )
             .child(match error {
                 Some(e) => div().text_color(theme.danger).child(e),
                 None => div()
@@ -256,16 +302,14 @@ impl Render for PlotView {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Input::new(&self.y_min).id("y-min").small().w(px(96.)))
-                    .child(Input::new(&self.y_max).id("y-max").small().w(px(96.)))
-                    .child(div().flex_1())
+                    .justify_end()
                     .child(
                         Button::new("reset-zoom")
                             .small()
                             .outline()
                             .label("Reset zoom")
                             .disabled(!zoomed)
-                            .on_click(cx.listener(|p, _, window, cx| p.reset_zoom(window, cx))),
+                            .on_click(cx.listener(|p, _, _, cx| p.reset_zoom(cx))),
                     )
                     .child(
                         Button::new("pause")
@@ -281,6 +325,7 @@ impl Render for PlotView {
                             .label("Clear")
                             .on_click(cx.listener(move |p, _, _, cx| {
                                 p.zoom = None;
+                                p.y_zoom = None;
                                 match &mut p.frozen {
                                     Some(Frozen::Sdo(v)) => v.clear(),
                                     Some(Frozen::Pdo(v)) => v.clear(),
@@ -507,9 +552,9 @@ fn chart(
                             });
                         }
                     });
-                    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                    window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                            let _ = view.update(cx, |p, cx| p.finish_drag(window, cx));
+                            let _ = view.update(cx, |p, cx| p.finish_drag(cx));
                         }
                     });
                 },

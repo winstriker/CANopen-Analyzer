@@ -409,11 +409,26 @@ async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
     let near = |a: f64, b: f64| (a - b).abs() < 0.05;
     assert!(near(x0, 1002.75) && near(x1, 1008.25), "{x0} {x1}");
     assert!(near(y0, 37.5) && near(y1, 152.5), "{y0} {y1}");
+    let fields = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let p = plot.read(cx);
+            (
+                p.y_min.read(cx).value().to_string(),
+                p.y_max.read(cx).value().to_string(),
+            )
+        })
+    };
+    assert_eq!(fields(cx), ("-20".into(), "".into())); // drag leaves the Y fields alone
 
-    // Reset zoom: back to automatic on both axes
+    // Reset zoom: all data in time, values back to the Y fields (automatic where empty)
     click(handle, cx, "reset-zoom");
+    assert_eq!(ranges(cx), [1000.0, 1011.0, -20.0, 210.0]);
+    assert_eq!(fields(cx), ("-20".into(), "".into()));
+
+    // Auto range: fills both fields with the automatic range
+    click(handle, cx, "auto-range");
+    assert_eq!(fields(cx), ("-10.0".into(), "210.0".into()));
     assert_eq!(ranges(cx), [1000.0, 1011.0, -10.0, 210.0]);
-    cx.update(|cx| assert!(plot.read(cx).y_min.read(cx).value().is_empty()));
 }
 
 #[gpui_kit::test]
