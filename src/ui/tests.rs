@@ -590,3 +590,121 @@ async fn preferences_switch_themes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(count(cx), 1);
 }
+
+#[gpui_kit::test]
+async fn trace_filter_and_log_windows(cx: &mut TestAppContext) {
+    use canopen_transceiver::bus::Frame;
+
+    use super::filter_window::{FilterTarget, FilterView};
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    let bounds = Bounds::new(Default::default(), size(px(1280.), px(900.)));
+    let options = || WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let (handle, main) = cx
+        .update(|cx| gpui_kit::open_window(options(), cx, |window, cx| cx.new(|cx| Main::new(window, cx))))
+        .await
+        .unwrap();
+    main.update(cx, |m, _| {
+        for (cob_id, rx) in [(0x181, true), (0x701, true), (0x080, false), (0x182, true)] {
+            m.s.trace.push_back(Frame {
+                ts: 0.0,
+                cob_id,
+                data: vec![1],
+                rx,
+                rtr: false,
+            });
+            m.s.seen_ids.insert(cob_id);
+        }
+    });
+    let shown = |cx: &mut TestAppContext| -> Vec<u16> {
+        cx.update(|cx| {
+            let s = &main.read(cx).s;
+            s.trace_rows().unwrap().into_iter().map(|i| s.trace[i].cob_id).collect()
+        })
+    };
+    let window_of = |cx: &mut TestAppContext, target| {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            main.read(cx)
+                .filters
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, h)| *h)
+        })
+    };
+
+    // The trace's Filter button opens the window; each box applies at once
+    click(handle, cx, "trace-filter");
+    let win = window_of(cx, FilterTarget::Trace).expect("filter window");
+    click(win, cx, ("id", 0x181usize));
+    assert_eq!(shown(cx), [0x701, 0x080, 0x182]);
+    click(win, cx, ("node", 1usize)); // node 1 mixed: checks both
+    assert_eq!(shown(cx), [0x181, 0x701, 0x080, 0x182]);
+    click(win, cx, "all-ids"); // all checked: none
+    assert!(shown(cx).is_empty());
+    click(win, cx, ("id", 0x182usize));
+    click(win, cx, ("node", 0usize)); // the "No node" group: SYNC
+    assert_eq!(shown(cx), [0x080, 0x182]);
+    click(win, cx, "tx");
+    assert_eq!(shown(cx), [0x182]);
+    // A folded group hides its IDs; its checkbox still works
+    click(win, cx, ("fold", 1usize));
+    let rows = |cx: &mut TestAppContext| {
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.find_all(("id", 0x181usize)).len()
+        })
+        .unwrap()
+    };
+    assert_eq!(rows(cx), 0);
+    click(win, cx, ("node", 1usize));
+    assert_eq!(shown(cx), [0x181, 0x701, 0x182]);
+    click(win, cx, ("node", 1usize));
+    click(win, cx, ("fold", 1usize));
+    assert_eq!(rows(cx), 1);
+    assert_eq!(shown(cx), [0x182]);
+    click(win, cx, "filter-reset");
+    assert_eq!(shown(cx).len(), 4);
+    click(win, cx, "rx");
+    // The trace's reset button shows all frames again
+    click(handle, cx, "trace-filter-reset");
+    assert_eq!(shown(cx).len(), 4);
+    click(win, cx, "filter-done");
+    assert!(cx.update_window(win, |_, _, _| ()).is_err());
+
+    // The menu action opens the log window; Start writes the frames that pass and closes it
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(super::StartLogging), cx)
+    })
+    .unwrap();
+    let win = window_of(cx, FilterTarget::Log).expect("log window");
+    cx.update_window(win, |_, window, _| window.remove_window()).unwrap();
+    let m = main.clone();
+    let (win, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(options(), cx, move |window, cx| {
+                cx.new(|cx| FilterView::new(m, FilterTarget::Log, window, cx))
+            })
+        })
+        .await
+        .unwrap();
+    let path = std::env::temp_dir().join(format!("ui-log-{}.log", std::process::id()));
+    view.update(cx, |v, _| v.path = path.clone());
+    click(win, cx, "tx"); // received frames only
+    click(win, cx, "log-start");
+    assert!(cx.update_window(win, |_, _, _| ()).is_err());
+    cx.update(|cx| {
+        let log = main.read(cx).s.trace_log.as_ref().expect("logging");
+        assert_eq!(log.path, path);
+    });
+    // The status bar says so, and stops it
+    click(handle, cx, "log-stop");
+    cx.update(|cx| assert!(main.read(cx).s.trace_log.is_none()));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.lines().next().unwrap().ends_with(", filter: Rx"), "{text}");
+    let _ = std::fs::remove_file(path);
+}

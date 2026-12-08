@@ -375,19 +375,32 @@ fn session_end_to_end() {
             .map(|i| s.trace[i].clone())
             .collect::<Vec<_>>()
     };
-    s.trace_filter = "183".into();
+    s.trace_filter.text = "183".into();
     assert!(!rows(&s).is_empty() && rows(&s).iter().all(|f| f.cob_id == 0x183));
-    s.trace_filter = "nmt sync".into();
+    s.trace_filter.text = "nmt sync".into();
     assert!(
         rows(&s)
             .iter()
             .all(|f| f.cob_id == 0 || f.cob_id == 0x80 || f.cob_id >= 0x700)
     );
-    s.trace_filter = "tx 303".into();
+    s.trace_filter.text = "tx 303".into();
     assert!(!rows(&s).is_empty() && rows(&s).iter().all(|f| !f.rx && f.cob_id == 0x303));
-    s.trace_filter = "node:".into();
+    s.trace_filter.text = "node:".into();
     assert!(s.trace_rows().is_err());
-    s.trace_filter.clear();
+    s.trace_filter.text.clear();
+    // The window's boxes: IDs seen, by node; unchecking one hides it
+    assert!(s.seen_ids.contains(&0x183) && s.seen_ids.contains(&0x303));
+    let groups = s.filter_ids(&s.trace_filter);
+    assert!(groups[0].0.is_none() && groups[0].1.contains(&0x080)); // NMT, SYNC: no node, listed first
+    assert!(
+        groups
+            .iter()
+            .any(|(node, ids)| *node == Some(3) && ids.contains(&0x183))
+    );
+    s.trace_filter.set_id(0x183, false);
+    s.trace_filter.rx = false;
+    assert!(!rows(&s).is_empty() && rows(&s).iter().all(|f| f.cob_id != 0x183 && !f.rx));
+    s.trace_filter = Default::default();
     assert_eq!(s.trace_rows().unwrap().len(), s.trace.len());
     s.trace_paused = true;
     pump(&mut s, |_| false, 0.05);
@@ -416,9 +429,12 @@ fn trace_log_to_file() {
     s.conn.channel = unique("log");
     s.conn.emulator = false;
     let path = std::env::temp_dir().join(format!("{}.log", unique("trace-log")));
-    s.log_filter = "node:".into();
+    s.log_filter.text = "node:".into();
     assert!(s.start_trace_log(path.clone()).is_err() && s.trace_log.is_none() && !path.exists());
-    s.log_filter = "rx 185 -data:FF".into();
+    s.log_filter.text = "-data:FF".into();
+    s.log_filter.tx = false;
+    s.log_filter.set_all_ids(false);
+    s.log_filter.set_id(0x185, true); // only 185, though it wasn't seen yet
     s.start_trace_log(path.clone()).unwrap();
     s.connect().unwrap();
     s.trace_paused = true; // pausing the trace doesn't pause the log
@@ -438,7 +454,7 @@ fn trace_log_to_file() {
 
     let text = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[0].starts_with("# CANopen trace started ") && lines[0].ends_with(", filter: rx 185 -data:FF"));
+    assert!(lines[0].starts_with("# CANopen trace started ") && lines[0].ends_with(", filter: IDs 185, Rx, -data:FF"));
     assert_eq!(lines.len(), 4, "{text}");
     assert!(lines[2].ends_with("  Rx  185  TPDO1 (5)     2  01 02"), "{}", lines[2]);
     assert!(lines[3].ends_with("  Rx  185  TPDO1 (5)     0  RTR"), "{}", lines[3]);
@@ -464,7 +480,7 @@ fn python_workspace_loads() {
         (0x2001, vec![0x34, 0x12])
     );
     assert_eq!((s.pdo_jobs[0].cob, s.pdo_jobs[0].data.clone()), (0x204, vec![1, 2]));
-    assert!(s.nmt.all && s.trace_filter == "PDO");
+    assert!(s.nmt.all && s.trace_filter.text == "PDO");
     assert!(s.load_json("{not json").is_err());
     assert!(Session::new().load_json("{}").is_ok()); // every field has a default
 }
@@ -539,7 +555,7 @@ fn trace_timing() {
         rx: true,
         rtr: false,
     }));
-    s.trace_filter = "185 SDO rx -data:0102".into();
+    s.trace_filter.text = "185 SDO rx -data:0102".into();
     let reps = 50;
     let t = Instant::now();
     let mut n = 0;

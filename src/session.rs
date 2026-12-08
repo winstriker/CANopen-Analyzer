@@ -1,7 +1,7 @@
 //! Everything the window shows and does, without the UI, so it can be tested headless.
 //! The UI calls `poll` every millisecond and re-renders when it returns true.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bus::{CanBus, Frame, now};
 use crate::emulator::{EmulatedNode, Od};
-use crate::filter::FrameFilter;
+use crate::filter::{FilterForm, FrameFilter, form_or_text, id_groups};
 use crate::protocol::*;
 use crate::sdo::{SdoClient, SdoError};
 
@@ -346,8 +346,10 @@ pub struct Workspace {
     pub pdo: PdoForm,
     pub pdo_cyclic: Vec<PdoJobFile>,
     pub nmt: NmtForm,
-    pub trace_filter: String,
-    pub log_filter: String,
+    #[serde(deserialize_with = "form_or_text")]
+    pub trace_filter: FilterForm,
+    #[serde(deserialize_with = "form_or_text")]
+    pub log_filter: FilterForm,
 }
 
 impl Default for Workspace {
@@ -605,10 +607,12 @@ pub struct Session {
     pub sdo: SdoForm,
     pub pdo: PdoForm,
     pub nmt: NmtForm,
-    pub trace_filter: String,
+    pub trace_filter: FilterForm,
     pub trace_paused: bool,
     /// Filter for the next trace log.
-    pub log_filter: String,
+    pub log_filter: FilterForm,
+    /// COB-IDs received or sent since the trace was last cleared, for the filter window.
+    pub seen_ids: BTreeSet<u16>,
     /// Running trace log; it keeps going through pause, disconnect and workspace changes.
     pub trace_log: Option<TraceLog>,
     /// Index into `PDO_PRESETS`, None = custom COB-ID.
@@ -1192,30 +1196,37 @@ impl Session {
 
     // ------------------------------------------------------------ trace
 
-    /// Indexes into `trace` of the frames that pass `trace_filter` (syntax in `filter`), Err if it doesn't parse.
+    /// Indexes into `trace` of the frames that pass `trace_filter`, Err if it doesn't parse.
     pub fn trace_rows(&self) -> Result<Vec<usize>, String> {
-        let filter = FrameFilter::parse(&self.trace_filter)?;
+        let filter = self.trace_filter.compile()?;
         Ok((self.trace.iter().enumerate())
             .filter(|(_, f)| filter.matches(f))
             .map(|(i, _)| i)
             .collect())
     }
 
+    /// Empties the trace and the list of seen IDs.
+    pub fn clear_trace(&mut self) {
+        self.trace.clear();
+        self.seen_ids.clear();
+    }
+
+    /// The IDs the filter window lists for `form`, by node: those seen plus those the form names.
+    pub fn filter_ids(&self, form: &FilterForm) -> Vec<(Option<u8>, Vec<u16>)> {
+        id_groups(self.seen_ids.union(&form.except).copied())
+    }
+
     /// Starts writing the frames that pass `log_filter` to `path` (replacing the file), one line each,
     /// until `stop_trace_log`. Replaces a running log.
     // shortcut: one file, no size limit or rotation; roll over by size or day if logs get too big.
     pub fn start_trace_log(&mut self, path: PathBuf) -> Result<(), String> {
-        let filter = FrameFilter::parse(&self.log_filter)?;
+        let filter = self.log_filter.compile()?;
         self.stop_trace_log();
         let mut out = BufWriter::new(File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?);
         let header = format!(
             "# CANopen trace started {}, filter: {}\n# time  dir  COB-ID  type  DLC  data\n",
             date_time(now()),
-            if self.log_filter.trim().is_empty() {
-                "none"
-            } else {
-                self.log_filter.trim()
-            }
+            self.log_filter.summary()
         );
         (out.write_all(header.as_bytes()).and_then(|()| out.flush()))
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1376,6 +1387,7 @@ impl Session {
             let code = u16::from_le_bytes([f.data[0], f.data[1]]);
             self.nodes.entry((cob - EMCY) as u8).or_default().emcy = Some((f.ts, code, f.data[2]));
         }
+        self.seen_ids.insert(f.cob_id);
         if let Some(log) = &mut self.trace_log
             && log.filter.matches(&f)
         {

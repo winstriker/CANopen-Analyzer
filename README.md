@@ -17,8 +17,11 @@ emulated node when no hardware is attached. Written in Rust with [gpui](https://
   either byte order.
 - **Network**: NMT commands to one node or all, SYNC once or cyclic, and a node list with state,
   last heartbeat and last EMCY.
-- **Trace**: every frame, decoded by function code, with filter, pause and follow. Error frames
-  (EMCY with an error, SDO aborts) are highlighted.
+- **Trace**: every frame, decoded by function code, with pause and follow. Error frames
+  (EMCY with an error, SDO aborts) are highlighted. The filter window picks message IDs by node,
+  direction, errors and data bytes.
+- **Logging sessions**: menu → Start Logging Session… writes the frames that pass its own filter
+  to a file until stopped; the status bar shows it while it runs.
 - **Workspaces**: save and open the whole setup (connection, forms, cyclic jobs) as
   `.canworkspace` files. The current one is restored on the next start. Files from the Python
   version open as well.

@@ -1,6 +1,7 @@
 //! The window: a thin view over `Session`, which holds all state and logic.
 
 mod dictionary;
+mod filter_window;
 mod job_dialog;
 mod network;
 mod pdo;
@@ -31,6 +32,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use filter_window::{FilterTarget, FilterView};
 use plot::{PlotField, PlotView};
 #[cfg(feature = "screenshot")]
 use prefs::PrefsWindow;
@@ -39,7 +41,15 @@ use widgets::*;
 
 gpui_kit::actions!(
     canopen,
-    [NewWorkspace, OpenWorkspace, SaveWorkspace, OpenPreferences, Quit]
+    [
+        NewWorkspace,
+        OpenWorkspace,
+        SaveWorkspace,
+        StartLogging,
+        StopLogging,
+        OpenPreferences,
+        Quit
+    ]
 );
 
 const EXT: &str = "canworkspace";
@@ -69,6 +79,9 @@ pub fn init(cx: &mut App) {
             MenuItem::action("New Workspace", NewWorkspace),
             MenuItem::action("Open Workspace…", OpenWorkspace),
             MenuItem::action("Save Workspace As…", SaveWorkspace),
+            MenuItem::separator(),
+            MenuItem::action("Start Logging Session…", StartLogging),
+            MenuItem::action("Stop Logging Session", StopLogging),
         ]),
     ]);
     ThemeRegistry::global_mut(cx)
@@ -141,8 +154,6 @@ enum F {
     StepData,
     NmtNode,
     SyncPeriod,
-    TraceFilter,
-    LogFilter,
     OdValue,
     // The cyclic job dialog's inputs for the page's form fields (one input can't render in two places)
     JobSdoNode,
@@ -300,16 +311,6 @@ fn bindings() -> Vec<(&'static str, Get, Set)> {
                 }
             },
         ),
-        (
-            "Filter: 185 sdo node:5 rx -sync…",
-            |s| s.trace_filter.clone(),
-            |s, v| s.trace_filter = v.into(),
-        ),
-        (
-            "Log filter (all frames)",
-            |s| s.log_filter.clone(),
-            |s, v| s.log_filter = v.into(),
-        ),
         ("New value", |s| s.od_value.clone(), |s, v| s.od_value = v.into()),
     ];
     let copies = JOB_FIELDS.map(|f| b[f as usize]);
@@ -360,6 +361,7 @@ pub struct Main {
     /// Trace scroll offset seen by the last render, to tell a scroll up from a resize.
     trace_offset: Pixels,
     plots: Vec<(PlotTarget, AnyWindowHandle)>,
+    filters: Vec<(FilterTarget, AnyWindowHandle)>,
     workspace_path: Option<PathBuf>,
     dirty: bool,
     last_notify: Instant,
@@ -435,6 +437,7 @@ impl Main {
             trace_scroll: UniformListScrollHandle::new(),
             trace_offset: px(0.),
             plots: Vec::new(),
+            filters: Vec::new(),
             workspace_path: None,
             dirty: false,
             last_notify: Instant::now(),
@@ -520,6 +523,20 @@ impl Main {
                     let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-pdo-plot.png")));
                 }
             });
+            for (target, name) in [(FilterTarget::Trace, "filter"), (FilterTarget::Log, "log")] {
+                let _ = this.update(cx, |m, cx| {
+                    m.s.trace_filter.set_id(0x080, false);
+                    m.open_filter(target, cx)
+                });
+                wait(1500).await;
+                let _ = this.update(cx, |m, cx| {
+                    if let Some((_, handle)) = m.filters.iter().find(|(t, _)| *t == target) {
+                        let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-{name}.png")));
+                    }
+                });
+            }
+            // The dictionary shot shows the status bar of a running log session
+            let _ = this.update(cx, |m, _| m.s.start_trace_log(format!("{prefix}-tour.log").into()));
             let _ = Self::in_window(&this, cx, |m, window, cx| {
                 m.s.disconnect();
                 m.s.conn.mode = Mode::Slave;
@@ -820,12 +837,46 @@ impl Main {
     }
 }
 
+impl Main {
+    /// Opens the trace filter or the log session window, or brings it to the front.
+    fn open_filter(&mut self, target: FilterTarget, cx: &mut Context<Self>) {
+        self.filters
+            .retain(|(t, handle)| *t != target || handle.update(cx, |_, window, _| window.activate_window()).is_ok());
+        if self.filters.iter().any(|(t, _)| *t == target) {
+            return;
+        }
+        let main = cx.entity();
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(target.title().into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(460.), px(if target == FilterTarget::Log { 800. } else { 700. })),
+                cx,
+            ))),
+            ..Default::default()
+        };
+        let task = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| FilterView::new(main, target, window, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((handle, _)) = task.await {
+                let _ = this.update(cx, |m, _| m.filters.push((target, handle)));
+            }
+        })
+        .detach();
+    }
+}
+
 // ---------------------------------------------------------------- rendering
 
 impl Main {
     fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
         let (theme, view, s) = (cx.theme(), cx.entity(), &self.s);
         let on = s.is_connected();
+        let logging = s.trace_log.is_some();
         let ifaces = interfaces()
             .into_iter()
             .map(|i| (SharedString::from(i), i.to_string()))
@@ -923,10 +974,15 @@ impl Main {
                     .small()
                     .icon(IconName::Menu)
                     .tooltip("Menu")
-                    .dropdown_menu(|menu, _, _| {
+                    .dropdown_menu(move |menu, _, _| {
                         menu.menu("New Workspace", Box::new(NewWorkspace))
                             .menu("Open Workspace…", Box::new(OpenWorkspace))
                             .menu("Save Workspace As…", Box::new(SaveWorkspace))
+                            .separator()
+                            .map(|menu| match logging {
+                                true => menu.menu("Stop Logging Session", Box::new(StopLogging)),
+                                false => menu.menu("Start Logging Session…", Box::new(StartLogging)),
+                            })
                             .separator()
                             .menu("Preferences…", Box::new(OpenPreferences))
                     }),
@@ -974,6 +1030,32 @@ impl Main {
             }))
             .child(parts.join("  ·  "))
             .child(div().flex_1())
+            .when_some(s.trace_log.as_ref(), |d, log| {
+                let name = log.path.file_name().unwrap_or_default().to_string_lossy();
+                d.child(
+                    h_flex()
+                        .id("log-status")
+                        .gap_2()
+                        .text_color(theme.foreground)
+                        .tooltip({
+                            let path = log.path.display().to_string();
+                            move |window, cx| gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(window, cx)
+                        })
+                        .child(div().size(px(8.)).rounded_full().bg(theme.danger))
+                        .child(format!("Logging to {name}  ·  {} frames", log.frames)),
+                )
+                .child(
+                    Button::new("log-stop")
+                        .xsmall()
+                        .ghost()
+                        .label("Stop")
+                        .on_click(cx.listener(|m, _, _, cx| {
+                            m.s.stop_trace_log();
+                            cx.notify()
+                        })),
+                )
+                .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+            })
             .child(format!("Rx {}   Tx {}", s.rx_count, s.tx_count))
     }
 }
@@ -999,6 +1081,16 @@ impl Render for Main {
             .on_action(cx.listener(|m, _: &NewWorkspace, w, cx| m.new_workspace(w, cx)))
             .on_action(cx.listener(|m, _: &OpenWorkspace, w, cx| m.open_workspace(w, cx)))
             .on_action(cx.listener(|m, _: &SaveWorkspace, w, cx| m.save_workspace(w, cx)))
+            // Only one is available at a time; the menu bar greys out the other
+            .when(self.s.trace_log.is_none(), |d| {
+                d.on_action(cx.listener(|m, _: &StartLogging, _, cx| m.open_filter(FilterTarget::Log, cx)))
+            })
+            .when(self.s.trace_log.is_some(), |d| {
+                d.on_action(cx.listener(|m, _: &StopLogging, _, cx| {
+                    m.s.stop_trace_log();
+                    cx.notify()
+                }))
+            })
             .child(self.toolbar(cx))
             .child(
                 TabBar::new("pages")

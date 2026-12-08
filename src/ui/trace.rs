@@ -1,14 +1,14 @@
-use canopen_transceiver::filter::{FILTER_HELP, FrameFilter};
 use canopen_transceiver::protocol::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollbarHandle;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex};
+use gpui_kit::component::{ActiveTheme, IconName, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::filter_window::FilterTarget;
 use super::widgets::*;
-use super::{F, Main, clock};
+use super::{Main, clock};
 
 impl Main {
     pub(super) fn trace(&mut self, cx: &Context<Self>) -> impl IntoElement {
@@ -73,27 +73,36 @@ impl Main {
                 format!("{} / {}", self.trace_rows.len(), s.trace.len()),
             ),
         };
-        let log = s.trace_log.as_ref().map(|l| {
-            let name = l.path.file_name().unwrap_or_default().to_string_lossy();
-            (format!("{name} · {} frames", l.frames), l.path.display().to_string())
-        });
+        let filtered = s.trace_filter.is_active();
         card(
             "Trace",
             h_flex()
                 .gap_3()
                 .child(
-                    self.input(F::TraceFilter)
-                        .xsmall()
-                        .w(px(240.))
-                        .prefix(Icon::new(IconName::Search).xsmall())
-                        .cleanable(true),
-                )
-                .child(
-                    Button::new("filter-help")
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Info)
-                        .tooltip(FILTER_HELP),
+                    h_flex()
+                        .child(
+                            Button::new("trace-filter")
+                                .xsmall()
+                                .icon(IconName::Search)
+                                .label("Filter…")
+                                .tooltip(format!("Showing {}", s.trace_filter.summary()))
+                                .when(filtered, |b| b.primary())
+                                .when(!filtered, |b| b.ghost())
+                                .on_click(cx.listener(|m, _, _, cx| m.open_filter(FilterTarget::Trace, cx))),
+                        )
+                        .when(filtered, |d| {
+                            d.child(
+                                Button::new("trace-filter-reset")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .tooltip("Show all frames")
+                                    .on_click(cx.listener(|m, _, _, cx| {
+                                        m.s.trace_filter = Default::default();
+                                        cx.notify()
+                                    })),
+                            )
+                        }),
                 )
                 .child(count)
                 .child(
@@ -123,38 +132,10 @@ impl Main {
                         .ghost()
                         .label("Clear")
                         .on_click(cx.listener(|m, _, _, cx| {
-                            m.s.trace.clear();
+                            m.s.clear_trace();
                             cx.notify()
                         })),
-                )
-                .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
-                .child(
-                    self.input(F::LogFilter)
-                        .xsmall()
-                        .w(px(200.))
-                        .prefix(Icon::new(IconName::FileText).xsmall())
-                        .disabled(log.is_some()),
-                )
-                .when_some(log.as_ref(), |d, (status, _)| {
-                    d.child(small(theme.muted_foreground, status.clone()))
-                })
-                .child(match log {
-                    Some((_, path)) => Button::new("trace-log")
-                        .xsmall()
-                        .danger()
-                        .label("Stop log")
-                        .tooltip(path)
-                        .on_click(cx.listener(|m, _, _, cx| {
-                            m.s.stop_trace_log();
-                            cx.notify()
-                        })),
-                    None => Button::new("trace-log")
-                        .xsmall()
-                        .outline()
-                        .label("Log to file…")
-                        .tooltip("Write the frames that pass the log filter to a file")
-                        .on_click(cx.listener(|m, _, window, cx| m.start_trace_log(window, cx))),
-                }),
+                ),
             rows,
             cx,
         )
@@ -176,24 +157,5 @@ impl Main {
             self.scrolled_away = false;
         }
         self.trace_offset = offset;
-    }
-
-    /// Asks where to save, then starts the trace log there.
-    fn start_trace_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = FrameFilter::parse(&self.s.log_filter) {
-            return self.report(Err(e), window, cx); // say so before asking for a file
-        }
-        let dir = dirs::document_dir().unwrap_or_default();
-        let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
-        let name = format!("trace-{}.log", now.strftime("%Y%m%d-%H%M%S"));
-        let path = cx.prompt_for_new_path(&dir, Some(&name));
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = path.await else { return };
-            let _ = Self::in_window(&this, cx, |m, window, cx| {
-                let r = m.s.start_trace_log(path);
-                m.report(r, window, cx)
-            });
-        })
-        .detach();
     }
 }

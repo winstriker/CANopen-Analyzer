@@ -421,6 +421,12 @@ pub fn describe_cob_id(cob_id: u16) -> String {
     name.map_or("?".into(), |n| format!("{n} ({node})"))
 }
 
+/// Node-ID of a node-specific COB-ID (EMCY, PDO, SDO, NMT EC); None for NMT, SYNC, TIME and the rest.
+pub fn node_of(cob_id: u16) -> Option<u8> {
+    let node = (cob_id & 0x7F) as u8;
+    (node != 0 && matches!(cob_id & 0x780, 0x080 | 0x180..=0x600 | 0x700)).then_some(node)
+}
+
 /// True for TPDO1..4 / RPDO1..4 COB-IDs of nodes 1..127.
 pub fn is_pdo(cob_id: u16) -> bool {
     let func = cob_id & 0x780;
