@@ -809,6 +809,13 @@ async fn preferences_switch_themes(cx: &mut TestAppContext) {
     cx.update(|cx| cx.dispatch_action(&super::OpenPreferences));
     cx.run_until_parked();
     assert_eq!(count(cx), 1);
+
+    // Reattaching by drop is off until switched on
+    let prefs = cx.update(|cx| cx.windows()[0]);
+    let drag_reattach = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<super::prefs::Prefs>().drag_reattach);
+    assert!(!drag_reattach(cx));
+    click(prefs, cx, "drag-reattach");
+    assert!(drag_reattach(cx));
 }
 
 #[gpui_kit::test]
@@ -927,4 +934,84 @@ async fn trace_filter_and_log_windows(cx: &mut TestAppContext) {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.lines().next().unwrap().ends_with(", filter: Rx"), "{text}");
     let _ = std::fs::remove_file(path);
+}
+
+#[gpui_kit::test]
+async fn cards_detach_and_come_back(cx: &mut TestAppContext) {
+    use super::Section;
+    use gpui_kit::point;
+
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    let bounds = Bounds::new(Default::default(), size(px(1280.), px(900.)));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let (handle, main) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Main::new(window, cx))))
+        .await
+        .unwrap();
+    let windows = |cx: &mut TestAppContext| cx.update(|cx| cx.windows().len());
+    let detached = |cx: &mut TestAppContext, s| cx.update(|cx| main.read(cx).is_detached(s));
+    let has = |cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str| {
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+        .unwrap()
+    };
+    // Drags the title of the card holding `button` (the title is at the card's left) to `to`
+    let drag_title = |cx: &mut TestAppContext, button: &'static str, to| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let y = window.find(button).bounds().center().y;
+            window.drag(point(px(30.), y), to, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // Let go inside the window: nothing happens
+    drag_title(cx, "trace-clear", point(px(600.), px(300.)));
+    assert!(!detached(cx, Section::Trace) && windows(cx) == 1);
+
+    // Out of the window: the trace gets its own window and leaves the main one; its buttons work there
+    drag_title(cx, "trace-clear", point(px(1400.), px(300.)));
+    assert!(detached(cx, Section::Trace) && windows(cx) == 2);
+    let win = cx.update(|cx| main.read(cx).detached[0].1.unwrap());
+    assert!(!has(cx, handle, "trace-clear") && has(cx, win, "trace-clear"));
+    main.update(cx, |m, _| m.s.trace_paused = true);
+    click(win, cx, "pause");
+    cx.update(|cx| assert!(!main.read(cx).s.trace_paused));
+
+    // Its window dropped over the main window: stays out by default, back in place once enabled in the preferences
+    main.update(cx, |m, cx| {
+        m.dropped_window(Section::Trace, point(px(600.), px(10.)), cx)
+    });
+    cx.run_until_parked();
+    assert!(detached(cx, Section::Trace) && windows(cx) == 2);
+    cx.update(|cx| cx.global_mut::<super::prefs::Prefs>().drag_reattach = true);
+    main.update(cx, |m, cx| {
+        m.dropped_window(Section::Trace, point(px(1400.), px(300.)), cx)
+    });
+    cx.run_until_parked();
+    assert!(detached(cx, Section::Trace) && windows(cx) == 2);
+    main.update(cx, |m, cx| {
+        m.dropped_window(Section::Trace, point(px(600.), px(10.)), cx)
+    });
+    cx.run_until_parked();
+    assert!(!detached(cx, Section::Trace) && windows(cx) == 1);
+    assert!(has(cx, handle, "trace-clear"));
+
+    // Closing a card's window also puts it back. "+" in a dragged-out Cyclic card opens the dialog in the main window.
+    drag_title(cx, "sdo-new", point(px(600.), px(-40.)));
+    assert!(detached(cx, Section::SdoJobs) && !has(cx, handle, "sdo-new"));
+    let win = cx.update(|cx| main.read(cx).detached[0].1.unwrap());
+    click(win, cx, "sdo-new");
+    cx.run_until_parked();
+    assert!(dialog_open(handle, cx) && !dialog_open(win, cx));
+    cx.update_window(win, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    assert!(!detached(cx, Section::SdoJobs) && windows(cx) == 1);
 }

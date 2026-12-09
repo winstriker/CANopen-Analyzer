@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::widgets::*;
-use super::{F, JobKind, Main, PlotTarget, clock};
+use super::{F, JobKind, Main, PlotTarget, Section, clock};
 
 impl Main {
     /// Node, index, sub-index, type and common-object pickers of the SDO form, for the page or the job dialog.
@@ -61,9 +61,8 @@ impl Main {
             ))
     }
 
-    pub(super) fn sdo_page(&self, cx: &Context<Self>) -> impl IntoElement {
-        let s = &self.s;
-        let busy = s.sdo_busy;
+    pub(super) fn sdo_page(&mut self, cx: &Context<Self>) -> impl IntoElement {
+        let busy = self.s.sdo_busy;
         let form = v_flex()
             .gap_3()
             .child(self.sdo_object_fields(false, cx).child(div().flex_1()).child(labeled(
@@ -94,7 +93,16 @@ impl Main {
                             .on_click(Self::run(cx, |s, _| s.sdo_transfer(Op::Write))),
                     ),
             );
+        v_flex()
+            .size_full()
+            .gap_3()
+            .p_3()
+            .child(form)
+            .children(self.attached(Section::SdoJobs, cx))
+            .children(self.attached(Section::SdoLog, cx))
+    }
 
+    pub(super) fn sdo_jobs(&self, cx: &Context<Self>) -> Div {
         const JOB_COLS: &[Col] = &[
             ("On", 52.),
             ("Node", 52.),
@@ -111,7 +119,7 @@ impl Main {
             table(
                 "sdo-jobs",
                 JOB_COLS,
-                s.sdo_jobs.len(),
+                self.s.sdo_jobs.len(),
                 None,
                 Some(|m: &mut Main, i, window, cx| {
                     if let Some(id) = m.s.sdo_jobs.get(i).map(|j| j.id) {
@@ -166,7 +174,11 @@ impl Main {
                     (cells, Tone::Normal)
                 },
             );
+        self.section_card(Section::SdoJobs, Self::cyclic_actions(JobKind::Sdo, cx), jobs, cx)
+            .flex_1()
+    }
 
+    pub(super) fn sdo_log(&self, cx: &Context<Self>) -> Div {
         const LOG_COLS: &[Col] = &[
             ("Time", 112.),
             ("Node", 52.),
@@ -178,7 +190,7 @@ impl Main {
         let log = table(
             "sdo-log",
             LOG_COLS,
-            s.sdo_log.len(),
+            self.s.sdo_log.len(),
             None,
             None,
             cx,
@@ -206,27 +218,19 @@ impl Main {
             },
         );
 
-        v_flex()
-            .size_full()
-            .gap_3()
-            .p_3()
-            .child(form)
-            .child(card("Cyclic", Self::cyclic_actions(JobKind::Sdo, cx), jobs, cx).flex_1())
-            .child(
-                card(
-                    "Log",
-                    Button::new("sdo-log-clear")
-                        .xsmall()
-                        .ghost()
-                        .label("Clear")
-                        .on_click(cx.listener(|m, _, _, cx| {
-                            m.s.sdo_log.clear();
-                            cx.notify()
-                        })),
-                    log,
-                    cx,
-                )
-                .flex_1(),
-            )
+        self.section_card(
+            Section::SdoLog,
+            Button::new("sdo-log-clear")
+                .xsmall()
+                .ghost()
+                .label("Clear")
+                .on_click(cx.listener(|m, _, _, cx| {
+                    m.s.sdo_log.clear();
+                    cx.notify()
+                })),
+            log,
+            cx,
+        )
+        .flex_1()
     }
 }

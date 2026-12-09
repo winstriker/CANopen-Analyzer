@@ -1,6 +1,7 @@
-//! Preferences: theme choice, saved apart from workspaces.
+//! Preferences: theme choice and window behavior, saved apart from workspaces.
 
 use gpui_kit::component::button::Button;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Theme, ThemeRegistry, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -13,6 +14,8 @@ use super::widgets::{caption, picker};
 pub(super) struct Prefs {
     /// Theme name from the registry; empty = follow the system's light/dark appearance.
     pub(super) theme: String,
+    /// A dragged-out card goes back when its window is dropped on the main window (else only by closing it).
+    pub(super) drag_reattach: bool,
 }
 
 impl Global for Prefs {}
@@ -38,6 +41,10 @@ pub(super) fn apply_theme(cx: &mut App) {
 pub(super) fn set_theme(name: String, cx: &mut App) {
     cx.global_mut::<Prefs>().theme = name;
     apply_theme(cx);
+    save(cx);
+}
+
+fn save(cx: &App) {
     if let Some(path) = config_path("preferences.json") {
         let json = serde_json::to_string_pretty(cx.global::<Prefs>()).unwrap_or_default();
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|_| std::fs::write(&path, json));
@@ -62,7 +69,7 @@ pub(super) fn open_preferences(cx: &mut App) {
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(460.), px(240.)),
+            size(px(460.), px(300.)),
             cx,
         ))),
         ..Default::default()
@@ -90,7 +97,17 @@ impl Render for PrefsView {
             .iter()
             .find(|(_, name)| *name == current)
             .map_or("System".into(), |(label, _)| label.clone());
+        let drag_reattach = cx.global::<Prefs>().drag_reattach;
         let theme = cx.theme();
+        let row = || {
+            h_flex()
+                .justify_between()
+                .px_3()
+                .py_2()
+                .border_1()
+                .border_color(theme.border)
+                .rounded(theme.radius)
+        };
         v_flex()
             .size_full()
             .p_4()
@@ -99,22 +116,25 @@ impl Render for PrefsView {
             .text_color(theme.foreground)
             .text_sm()
             .child(caption("Appearance", cx))
+            .child(row().child("Theme").child(picker(
+                Button::new("theme").label(label).outline(),
+                themes,
+                Some(current),
+                &cx.entity(),
+                |_, name, _, cx| set_theme(name, cx),
+            )))
+            .child(div().h_2())
+            .child(caption("Windows", cx))
             .child(
-                h_flex()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(theme.radius)
-                    .child("Theme")
-                    .child(picker(
-                        Button::new("theme").label(label).outline(),
-                        themes,
-                        Some(current),
-                        &cx.entity(),
-                        |_, name, _, cx| set_theme(name, cx),
-                    )),
+                row().child("Reattach by dropping on the main window").child(
+                    Switch::new("drag-reattach")
+                        .checked(drag_reattach)
+                        .on_change(|on: &bool, _, cx| {
+                            cx.global_mut::<Prefs>().drag_reattach = *on;
+                            save(cx);
+                            cx.refresh_windows();
+                        }),
+                ),
             )
     }
 }

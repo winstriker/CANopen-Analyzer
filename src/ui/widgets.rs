@@ -123,6 +123,30 @@ pub(super) fn labeled(label: &'static str, control: impl IntoElement, cx: &App) 
 }
 
 pub(super) fn card(title: &'static str, actions: impl IntoElement, body: impl IntoElement, cx: &App) -> Div {
+    card_frame(card_header(title, actions, cx), body, cx)
+}
+
+/// A card's title row: title on the left, actions on the right.
+pub(super) fn card_header(title: &'static str, actions: impl IntoElement, cx: &App) -> Div {
+    let theme = cx.theme();
+    h_flex()
+        .h(px(36.))
+        .px_3()
+        .gap_2()
+        .justify_between()
+        .bg(theme.table_head)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.table_head_foreground)
+                .child(title),
+        )
+        .child(h_flex().gap_1().child(actions))
+}
+
+pub(super) fn card_frame(header: Div, body: impl IntoElement, cx: &App) -> Div {
     let theme = cx.theme();
     v_flex()
         .min_h_0()
@@ -130,23 +154,7 @@ pub(super) fn card(title: &'static str, actions: impl IntoElement, body: impl In
         .border_color(theme.border)
         .rounded_lg()
         .overflow_hidden()
-        .child(
-            h_flex()
-                .h(px(36.))
-                .px_3()
-                .gap_2()
-                .justify_between()
-                .bg(theme.table_head)
-                .border_b_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.table_head_foreground)
-                        .child(title),
-                )
-                .child(h_flex().gap_1().child(actions)),
-        )
+        .child(header)
         .child(body)
 }
 

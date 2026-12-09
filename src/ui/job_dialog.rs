@@ -22,6 +22,17 @@ impl Main {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // From a dragged-out card: the dialog opens in the main window, where its inputs and `tick` live
+        if window.window_handle() != self.main_window {
+            let (main, handle) = (cx.entity(), self.main_window);
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    main.update(cx, |m, cx| m.open_job_dialog(kind, edit, window, cx))
+                });
+            });
+            return;
+        }
         if let Some(id) = edit {
             let found = match kind {
                 JobKind::Sdo => self.s.edit_sdo_job(id).map(|op| self.job_op = op).is_some(),

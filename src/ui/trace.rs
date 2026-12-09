@@ -8,10 +8,10 @@ use gpui_kit::*;
 
 use super::filter_window::FilterTarget;
 use super::widgets::*;
-use super::{Main, clock};
+use super::{Main, Section, clock};
 
 impl Main {
-    pub(super) fn trace(&mut self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn trace(&mut self, cx: &Context<Self>) -> Div {
         let filter_error = match self.s.trace_rows() {
             Ok(rows) => {
                 self.trace_rows = rows;
@@ -74,8 +74,8 @@ impl Main {
             ),
         };
         let filtered = s.trace_filter.is_active();
-        card(
-            "Trace",
+        self.section_card(
+            Section::Trace,
             h_flex()
                 .gap_3()
                 .child(

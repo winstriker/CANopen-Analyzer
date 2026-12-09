@@ -1,5 +1,6 @@
 //! The window: a thin view over `Session`, which holds all state and logic.
 
+mod detach;
 mod dictionary;
 mod filter_window;
 mod job_dialog;
@@ -32,6 +33,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use detach::{CardDrag, Section};
 use filter_window::{FilterTarget, FilterView};
 use plot::{PlotField, PlotView};
 #[cfg(feature = "screenshot")]
@@ -362,6 +364,10 @@ pub struct Main {
     trace_offset: Pixels,
     plots: Vec<(PlotTarget, AnyWindowHandle)>,
     filters: Vec<(FilterTarget, AnyWindowHandle)>,
+    /// Cards dragged out into their own window (the handle comes once the window is open).
+    detached: Vec<(Section, Option<AnyWindowHandle>)>,
+    drag: Option<CardDrag>,
+    main_window: AnyWindowHandle,
     workspace_path: Option<PathBuf>,
     dirty: bool,
     last_notify: Instant,
@@ -413,6 +419,10 @@ impl Main {
             m.save_autosave();
             async {}
         }));
+        let this = cx.weak_entity();
+        subs.push(cx.on_window_closed(move |cx, id| {
+            let _ = this.update(cx, |m, cx| m.window_closed(id, cx));
+        }));
         // Drains frames and results into the view. Cyclic jobs don't depend on it: they're timed on the session's
         // ticker thread, so a blocked UI thread (window drag on macOS) only delays the display.
         cx.spawn_in(window, async move |this, cx| {
@@ -438,6 +448,9 @@ impl Main {
             trace_offset: px(0.),
             plots: Vec::new(),
             filters: Vec::new(),
+            detached: Vec::new(),
+            drag: None,
+            main_window: window.window_handle(),
             workspace_path: None,
             dirty: false,
             last_notify: Instant::now(),
@@ -522,6 +535,17 @@ impl Main {
                 if let Some((_, handle)) = m.plots.first() {
                     let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-pdo-plot.png")));
                 }
+            });
+            // The trace dragged out into its own window
+            let _ = Self::in_window(&this, cx, |m, window, cx| {
+                m.detach(Section::Trace, point(px(-300.), px(200.)), window, cx)
+            });
+            wait(1500).await;
+            let _ = this.update(cx, |m, cx| {
+                if let Some(&(_, Some(handle))) = m.detached.first() {
+                    let _ = handle.update(cx, |_, window, _| shot(window, format!("{prefix}-detached.png")));
+                }
+                m.reattach(Section::Trace, cx);
             });
             for (target, name) in [(FilterTarget::Trace, "filter"), (FilterTarget::Log, "log")] {
                 let _ = this.update(cx, |m, cx| {
@@ -1069,9 +1093,11 @@ impl Render for Main {
             Page::Network => self.network_page(cx).into_any_element(),
             Page::Dictionary => self.dictionary_page(cx).into_any_element(),
         };
-        let trace = self.trace(cx).into_any_element();
+        let trace = self.attached(Section::Trace, cx);
+        let drag_layer = self.drag_layer(cx);
         let theme = cx.theme();
         v_flex()
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -1110,15 +1136,19 @@ impl Render for Main {
                         cx.notify()
                     })),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    v_resizable("split").child(resizable_panel().child(page)).child(
-                        resizable_panel()
-                            .size(px(280.))
-                            .child(div().size_full().p_3().pt_0().child(trace)),
+            .child(div().flex_1().min_h_0().map(|d| {
+                match trace {
+                    Some(trace) => d.child(
+                        v_resizable("split").child(resizable_panel().child(page)).child(
+                            resizable_panel()
+                                .size(px(280.))
+                                .child(div().size_full().p_3().pt_0().child(trace)),
+                        ),
                     ),
-                ),
-            )
+                    None => d.child(page),
+                }
+            }))
             .child(self.status_bar(cx))
+            .when_some(drag_layer, |d, layer| d.cursor_grabbing().child(layer))
     }
 }
