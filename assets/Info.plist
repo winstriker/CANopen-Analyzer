@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>CANopen Transceiver</string>
+    <string>CANopen Analyzer</string>
     <key>CFBundleDisplayName</key>
-    <string>CANopen Transceiver</string>
+    <string>CANopen Analyzer</string>
     <key>CFBundleIdentifier</key>
-    <string>io.canopen.transceiver</string>
+    <string>io.canopen.analyzer</string>
     <key>CFBundleExecutable</key>
-    <string>canopen-transceiver</string>
+    <string>canopen-analyzer</string>
     <key>CFBundleIconFile</key>
     <string>icon</string>
     <key>CFBundlePackageType</key>

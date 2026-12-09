@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use canopen_transceiver::protocol::FieldKind;
+use canopen_analyzer::protocol::FieldKind;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};

@@ -1,8 +1,8 @@
 [package]
-name = "canopen-transceiver"
+name = "canopen-analyzer"
 version = "0.4.0"
 edition = "2024"
-description = "Desktop CANopen (CiA 301) transceiver: SDO, PDO, NMT, SYNC and an emulated node"
+description = "Desktop CANopen (CiA 301) analyzer: SDO, PDO, NMT, SYNC and an emulated node"
 
 [features]
 # CANOPEN_SCREENSHOT=<prefix> saves <prefix>-<page>.png of every page, then quits

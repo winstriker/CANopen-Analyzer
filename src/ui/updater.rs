@@ -1,11 +1,11 @@
 //! The update check (on at startup if enabled in the preferences) and the dialog that downloads, installs and
-//! restarts into a newer release. The work itself is in `canopen_transceiver::update`.
+//! restarts into a newer release. The work itself is in `canopen_analyzer::update`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use canopen_transceiver::update::{self, Release, VERSION};
+use canopen_analyzer::update::{self, Release, VERSION};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
 use gpui_kit::component::link::Link;

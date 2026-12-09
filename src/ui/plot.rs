@@ -4,8 +4,8 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use canopen_transceiver::protocol::*;
-use canopen_transceiver::session::{Session, pdo_points};
+use canopen_analyzer::protocol::*;
+use canopen_analyzer::session::{Session, pdo_points};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};

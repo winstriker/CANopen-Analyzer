@@ -18,9 +18,9 @@ mod widgets;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use canopen_transceiver::bus::{BITRATES, default_channel, has_bitrate, interfaces};
-use canopen_transceiver::protocol::*;
-use canopen_transceiver::session::*;
+use canopen_analyzer::bus::{BITRATES, default_channel, has_bitrate, interfaces};
+use canopen_analyzer::protocol::*;
+use canopen_analyzer::session::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu;
@@ -73,7 +73,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenPreferences, cx| open_preferences(cx));
     cx.set_menus([
-        Menu::new("CANopen Transceiver").items([
+        Menu::new("CANopen Analyzer").items([
             MenuItem::action("Preferences…", OpenPreferences),
             MenuItem::separator(),
             MenuItem::action("Quit", Quit),
@@ -90,6 +90,7 @@ pub fn init(cx: &mut App) {
     ThemeRegistry::global_mut(cx)
         .load_themes_from_str(include_str!("../../assets/themes.json"))
         .expect("bundled themes");
+    migrate_config();
     let prefs = config_path("preferences.json")
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|json| serde_json::from_str(&json).ok())
@@ -103,7 +104,17 @@ fn config_path(name: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    Some(dirs::config_dir()?.join("CanOpenTransceiver").join(name))
+    Some(dirs::config_dir()?.join("CANopenAnalyzer").join(name))
+}
+
+/// Moves the config dir of versions before the rename (CANopen Transceiver), so preferences and the autosave stay.
+fn migrate_config() {
+    if let Some(dir) = dirs::config_dir().filter(|_| !cfg!(test)) {
+        let (old, new) = (dir.join("CanOpenTransceiver"), dir.join("CANopenAnalyzer"));
+        if old.is_dir() && !new.exists() {
+            let _ = std::fs::rename(old, new);
+        }
+    }
 }
 
 fn autosave_path() -> Option<PathBuf> {

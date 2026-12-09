@@ -1,5 +1,5 @@
-use canopen_transceiver::protocol::*;
-use canopen_transceiver::session::*;
+use canopen_analyzer::protocol::*;
+use canopen_analyzer::session::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{IconName, Sizable, h_flex, v_flex};

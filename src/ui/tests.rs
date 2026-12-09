@@ -1,7 +1,7 @@
 //! UI integration test: real clicks and typing in a headless window, checked against the session.
 use std::time::{Duration, Instant};
 
-use canopen_transceiver::session::{Op, Wave};
+use canopen_analyzer::session::{Op, Wave};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
@@ -345,7 +345,7 @@ fn axis_ticks_and_ranges() {
 
 #[gpui_kit::test]
 async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
-    use canopen_transceiver::session::RxPdo;
+    use canopen_analyzer::session::RxPdo;
 
     use super::PlotView;
     use super::plot::PlotField;
@@ -638,7 +638,7 @@ async fn plot_pause_scale_and_zoom(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn plot_reopens_after_close(cx: &mut TestAppContext) {
-    use canopen_transceiver::session::RxPdo;
+    use canopen_analyzer::session::RxPdo;
 
     cx.update(gpui_kit::init);
     cx.update(super::init);
@@ -688,7 +688,7 @@ async fn plot_reopens_after_close(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn trace_follow_stops_on_scroll_up(cx: &mut TestAppContext) {
-    use canopen_transceiver::bus::Frame;
+    use canopen_analyzer::bus::Frame;
     use gpui_kit::component::scroll::ScrollbarHandle;
     use gpui_kit::{ScrollDelta, point};
 
@@ -820,7 +820,7 @@ async fn preferences_switch_themes(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn trace_filter_and_log_windows(cx: &mut TestAppContext) {
-    use canopen_transceiver::bus::Frame;
+    use canopen_analyzer::bus::Frame;
 
     use super::filter_window::{FilterTarget, FilterView};
     cx.update(gpui_kit::init);
@@ -1019,7 +1019,7 @@ async fn cards_detach_and_come_back(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn update_dialog(cx: &mut TestAppContext) {
     use super::updater::Updater;
-    use canopen_transceiver::update::Release;
+    use canopen_analyzer::update::Release;
     use std::sync::{Arc, atomic::AtomicU64};
 
     cx.update(gpui_kit::init);

@@ -15,7 +15,7 @@ fn main() {
             ui::init(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some(concat!("CANopen Transceiver - v", env!("CARGO_PKG_VERSION")).into()),
+                    title: Some(concat!("CANopen Analyzer - v", env!("CARGO_PKG_VERSION")).into()),
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -23,7 +23,7 @@ fn main() {
                     size(px(1180.), px(800.)),
                     cx,
                 ))),
-                app_id: Some("canopen-transceiver".into()),
+                app_id: Some("canopen-analyzer".into()),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
@@ -45,7 +45,7 @@ fn main() {
             cx.activate(true);
             if smoke_test {
                 // CI check of the packaged app: the UI starts and a bus opens, then quit.
-                canopen_transceiver::bus::CanBus::open("virtual", "smoke-test", 0).expect("virtual bus");
+                canopen_analyzer::bus::CanBus::open("virtual", "smoke-test", 0).expect("virtual bus");
                 cx.spawn(async |cx| {
                     cx.background_executor().timer(Duration::from_secs(2)).await;
                     cx.update(|cx| cx.quit());

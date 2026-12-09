@@ -2,8 +2,8 @@
 //! session fields); to edit a job, the job is loaded into the form and the form is put back when the dialog
 //! closes (`Main::tick`).
 
-use canopen_transceiver::protocol::hex;
-use canopen_transceiver::session::*;
+use canopen_analyzer::protocol::hex;
+use canopen_analyzer::session::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
 use gpui_kit::component::{ActiveTheme, IconName, Sizable, WindowExt, h_flex, v_flex};

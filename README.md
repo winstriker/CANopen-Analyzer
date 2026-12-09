@@ -1,4 +1,4 @@
-# CANopen Transceiver
+# CANopen Analyzer
 
 A desktop app for Windows, macOS and Linux to talk to CANopen (CiA 301) devices, or to a built-in
 emulated node when no hardware is attached. Written in Rust with [gpui](https://www.gpui.rs) and
@@ -69,7 +69,7 @@ counter), 2001 (U16, rw), 2002 (string, rw) and 2200:01 (last RPDO1). TPDO1 carr
 cargo test
 ```
 
-Unit tests cover the codecs and drivers; `tests/transceiver.rs` runs SDO, NMT and PDO against the
+Unit tests cover the codecs and drivers; `tests/analyzer.rs` runs SDO, NMT and PDO against the
 emulator and every window function through the app's session; `src/ui/tests.rs` has UI tests that
 click and type in a headless window. `cargo run --features screenshot` with `CANOPEN_SCREENSHOT=/tmp/shot`
 saves a picture of every page.
@@ -83,7 +83,7 @@ macOS shader source is committed as `ci/gpui-pre-apple-<version>.metal`; after u
 `ci/macos-shaders.sh` on a Mac. Pushing a `v*` tag attaches the builds to a GitHub release.
 
 The macOS app is not notarized. After downloading, run
-`xattr -dr com.apple.quarantine "CANopen Transceiver.app"` once. The Linux build needs glibc 2.39
+`xattr -dr com.apple.quarantine "CANopen Analyzer.app"` once. The Linux build needs glibc 2.39
 or newer (Ubuntu 24.04, Debian 13, Fedora 40).
 
 With Preferences → Updates on, the app checks the latest GitHub release at startup and offers to

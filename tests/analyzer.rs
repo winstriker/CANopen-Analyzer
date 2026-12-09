@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use canopen_transceiver::bus::{CanBus, Frame};
-use canopen_transceiver::emulator::EmulatedNode;
-use canopen_transceiver::protocol::{DataType, nmt_frame};
-use canopen_transceiver::sdo::{SdoClient, SdoError, abort_frame};
-use canopen_transceiver::session::{Mode, Op, PdoPattern, Session, Wave};
+use canopen_analyzer::bus::{CanBus, Frame};
+use canopen_analyzer::emulator::EmulatedNode;
+use canopen_analyzer::protocol::{DataType, nmt_frame};
+use canopen_analyzer::sdo::{SdoClient, SdoError, abort_frame};
+use canopen_analyzer::session::{Mode, Op, PdoPattern, Session, Wave};
 
 const NODE: u8 = 5;
 
@@ -15,7 +15,7 @@ fn unique(name: &str) -> String {
     format!(
         "{name}-{:?}-{}",
         std::thread::current().id(),
-        canopen_transceiver::bus::now()
+        canopen_analyzer::bus::now()
     )
 }
 
@@ -543,7 +543,7 @@ fn udp_multicast_external_emulator() {
     assert_eq!(bus.take_error(), None);
 }
 
-/// Timing only: `cargo test --release --test transceiver trace_timing -- --ignored --nocapture`.
+/// Timing only: `cargo test --release --test analyzer trace_timing -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn trace_timing() {

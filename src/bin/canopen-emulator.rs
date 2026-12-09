@@ -1,7 +1,7 @@
 //! Standalone emulated CANopen node, e.g. on udp_multicast next to the app in another process:
 //!   canopen-emulator --interface udp_multicast --channel 239.74.163.2 --node 5
 
-use canopen_transceiver::{bus::CanBus, emulator::EmulatedNode};
+use canopen_analyzer::{bus::CanBus, emulator::EmulatedNode};
 
 fn main() {
     let (mut iface, mut channel, mut bitrate, mut node) = ("udp_multicast".to_string(), None, 500_000u32, 1u8);
@@ -16,7 +16,7 @@ fn main() {
             _ => exit("usage: canopen-emulator [--interface NAME] [--channel CH] [--bitrate BPS] [--node ID]"),
         }
     }
-    let channel = channel.unwrap_or_else(|| canopen_transceiver::bus::default_channel(&iface).to_string());
+    let channel = channel.unwrap_or_else(|| canopen_analyzer::bus::default_channel(&iface).to_string());
     let bus = CanBus::open(&iface, &channel, bitrate).unwrap_or_else(|e| exit(&e));
     let _node = EmulatedNode::start(bus, node).unwrap_or_else(|e| exit(&e));
     println!("Emulated node {node} on {iface}:{channel}. Ctrl+C to quit.");

@@ -1,4 +1,4 @@
-use canopen_transceiver::protocol::*;
+use canopen_analyzer::protocol::*;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::switch::Switch;

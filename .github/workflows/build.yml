@@ -79,7 +79,7 @@ jobs:
       - name: Linux
         run: |
           cargo build --release --locked
-          xvfb-run -a timeout 120 target/release/canopen-transceiver --smoke-test
+          xvfb-run -a timeout 120 target/release/canopen-analyzer --smoke-test
 
       - uses: actions/download-artifact@v4
         with:
@@ -106,20 +106,20 @@ jobs:
         run: |
           version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
           mkdir -p out mac
-          tar -czf out/CANopenTransceiver-linux-x64.tar.gz -C target/release canopen-transceiver canopen-emulator
-          (cd target/x86_64-pc-windows-msvc/release && zip -q "$GITHUB_WORKSPACE/out/CANopenTransceiver-windows-x64.zip" canopen-transceiver.exe canopen-emulator.exe)
-          app="mac/CANopen Transceiver.app/Contents"
+          tar -czf out/CANopenAnalyzer-linux-x64.tar.gz -C target/release canopen-analyzer canopen-emulator
+          (cd target/x86_64-pc-windows-msvc/release && zip -q "$GITHUB_WORKSPACE/out/CANopenAnalyzer-windows-x64.zip" canopen-analyzer.exe canopen-emulator.exe)
+          app="mac/CANopen Analyzer.app/Contents"
           mkdir -p "$app/MacOS" "$app/Resources"
-          cp target/aarch64-apple-darwin/release/canopen-transceiver "$app/MacOS/"
+          cp target/aarch64-apple-darwin/release/canopen-analyzer "$app/MacOS/"
           cp assets/icon.icns "$app/Resources/"
           sed "s/@VERSION@/$version/" assets/Info.plist > "$app/Info.plist"
           cp target/aarch64-apple-darwin/release/canopen-emulator mac/
-          (cd mac && zip -qry "$GITHUB_WORKSPACE/out/CANopenTransceiver-macos-arm64.zip" .)
+          (cd mac && zip -qry "$GITHUB_WORKSPACE/out/CANopenAnalyzer-macos-arm64.zip" .)
           ls -lh out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: CANopenTransceiver
+          name: CANopenAnalyzer
           path: out/*
           if-no-files-found: error
 
@@ -132,7 +132,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CANopenTransceiver
+          name: CANopenAnalyzer
           path: out
       - uses: softprops/action-gh-release@v2
         with:

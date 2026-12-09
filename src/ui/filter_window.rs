@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use canopen_transceiver::filter::{FILTER_HELP, FilterForm};
-use canopen_transceiver::protocol::describe_cob_id;
-use canopen_transceiver::session::Session;
+use canopen_analyzer::filter::{FILTER_HELP, FilterForm};
+use canopen_analyzer::protocol::describe_cob_id;
+use canopen_analyzer::session::Session;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};

@@ -11,9 +11,9 @@ use std::time::Duration;
 const LATEST: &str = "https://api.github.com/repos/winstriker/CANopen-Analyzer/releases/latest";
 /// The app's executable in the release archives.
 const BIN: &str = if cfg!(windows) {
-    "canopen-transceiver.exe"
+    "canopen-analyzer.exe"
 } else {
-    "canopen-transceiver"
+    "canopen-analyzer"
 };
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -30,9 +30,9 @@ pub struct Release {
 /// This platform's release archive.
 fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Some("CANopenTransceiver-linux-x64.tar.gz"),
-        ("windows", "x86_64") => Some("CANopenTransceiver-windows-x64.zip"),
-        ("macos", "aarch64") => Some("CANopenTransceiver-macos-arm64.zip"),
+        ("linux", "x86_64") => Some("CANopenAnalyzer-linux-x64.tar.gz"),
+        ("windows", "x86_64") => Some("CANopenAnalyzer-windows-x64.zip"),
+        ("macos", "aarch64") => Some("CANopenAnalyzer-macos-arm64.zip"),
         _ => None,
     }
 }
@@ -47,7 +47,7 @@ fn agent() -> ureq::Agent {
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
-        .user_agent(concat!("canopen-transceiver/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("canopen-analyzer/", env!("CARGO_PKG_VERSION")))
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
         .timeout_per_read(Some(Duration::from_secs(30)))
@@ -204,8 +204,8 @@ fn file_from_tar_gz(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
 /// Replaces `bundle` with the .app in the zip: unpacked next to it, then swapped in by renaming.
 fn replace_bundle(archive: &[u8], bundle: &Path) -> Result<(), String> {
     let parent = bundle.parent().ok_or("no parent folder")?;
-    let new = parent.join(".canopen-transceiver-update.app");
-    let old = parent.join(".canopen-transceiver-old.app");
+    let new = parent.join(".canopen-analyzer-update.app");
+    let old = parent.join(".canopen-analyzer-old.app");
     let _ = fs::remove_dir_all(&new);
     let _ = fs::remove_dir_all(&old);
     let r = unpack_app(archive, &new).and_then(|()| {
@@ -329,14 +329,14 @@ mod tests {
         fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
         fs::write(bundle.join("Contents/MacOS").join(BIN), "old").unwrap();
         fs::write(bundle.join("Contents/stale"), "old").unwrap();
-        let bin = format!("CANopen Transceiver.app/Contents/MacOS/{BIN}");
+        let bin = format!("CANopen Analyzer.app/Contents/MacOS/{BIN}");
         // Not an app: the bundle stays as it was
         assert!(replace_bundle(&zip(&[("canopen-emulator", b"emu")]), &bundle).is_err());
         assert_eq!(fs::read(bundle.join("Contents/MacOS").join(BIN)).unwrap(), b"old");
 
         let archive = zip(&[
             (bin.as_str(), b"new"),
-            ("CANopen Transceiver.app/Contents/Info.plist", b"plist"),
+            ("CANopen Analyzer.app/Contents/Info.plist", b"plist"),
             ("canopen-emulator", b"emu"),
         ]);
         replace_bundle(&archive, &bundle).unwrap();
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(done.load(Ordering::Relaxed), release.size);
         if cfg!(target_os = "macos") {
             let dir = std::env::temp_dir().join(format!("canopen-update-gh-{}", std::process::id()));
-            let bundle = dir.join("CANopen Transceiver.app");
+            let bundle = dir.join("CANopen Analyzer.app");
             fs::create_dir_all(&bundle).unwrap();
             replace_bundle(&archive, &bundle).unwrap();
             assert!(bundle.join("Contents/MacOS").join(BIN).exists());
