@@ -12,6 +12,7 @@ mod sdo;
 #[cfg(test)]
 mod tests;
 mod trace;
+mod updater;
 mod widgets;
 
 use std::path::{Path, PathBuf};
@@ -372,6 +373,10 @@ pub struct Main {
     dirty: bool,
     last_notify: Instant,
     focus: FocusHandle,
+    updater: updater::Updater,
+    update_dialog: Option<gpui_kit::component::dialog::DialogId>,
+    /// `Prefs::check_updates` as last seen, so turning it on checks right away.
+    check_updates: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -415,6 +420,13 @@ impl Main {
                 Theme::sync_system_appearance(Some(window), cx);
             }
         }));
+        subs.push(cx.observe_global_in::<Prefs>(window, |m, window, cx| {
+            let on = cx.global::<Prefs>().check_updates;
+            if on && !m.check_updates {
+                m.check_updates(true, window, cx);
+            }
+            m.check_updates = on;
+        }));
         subs.push(cx.on_app_quit(|m: &mut Main, _| {
             m.save_autosave();
             async {}
@@ -455,9 +467,13 @@ impl Main {
             dirty: false,
             last_notify: Instant::now(),
             focus,
+            updater: Default::default(),
+            update_dialog: None,
+            check_updates: cx.global::<Prefs>().check_updates,
             _subs: subs,
         };
         main.fix_page();
+        main.check_updates(false, window, cx);
         main
     }
 
@@ -688,7 +704,7 @@ impl Main {
         let since = self.last_notify.elapsed();
         // the slave's dictionary changes without frames (0x2000 counts up): refresh it now and then
         if (self.dirty && since >= Duration::from_millis(33))
-            || (self.s.slave().is_some() && since >= Duration::from_millis(200))
+            || ((self.s.slave().is_some() || self.update_downloading()) && since >= Duration::from_millis(200))
         {
             self.dirty = false;
             self.last_notify = Instant::now();

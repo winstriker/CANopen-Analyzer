@@ -16,6 +16,8 @@ pub(super) struct Prefs {
     pub(super) theme: String,
     /// A dragged-out card goes back when its window is dropped on the main window (else only by closing it).
     pub(super) drag_reattach: bool,
+    /// Look for a newer release on GitHub at startup (and right away when turned on).
+    pub(super) check_updates: bool,
 }
 
 impl Global for Prefs {}
@@ -69,7 +71,7 @@ pub(super) fn open_preferences(cx: &mut App) {
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(460.), px(300.)),
+            size(px(460.), px(380.)),
             cx,
         ))),
         ..Default::default()
@@ -98,6 +100,7 @@ impl Render for PrefsView {
             .find(|(_, name)| *name == current)
             .map_or("System".into(), |(label, _)| label.clone());
         let drag_reattach = cx.global::<Prefs>().drag_reattach;
+        let check_updates = cx.global::<Prefs>().check_updates;
         let theme = cx.theme();
         let row = || {
             h_flex()
@@ -131,6 +134,19 @@ impl Render for PrefsView {
                         .checked(drag_reattach)
                         .on_change(|on: &bool, _, cx| {
                             cx.global_mut::<Prefs>().drag_reattach = *on;
+                            save(cx);
+                            cx.refresh_windows();
+                        }),
+                ),
+            )
+            .child(div().h_2())
+            .child(caption("Updates", cx))
+            .child(
+                row().child("Check for updates at startup").child(
+                    Switch::new("check-updates")
+                        .checked(check_updates)
+                        .on_change(|on: &bool, _, cx| {
+                            cx.global_mut::<Prefs>().check_updates = *on; // the main window checks now (observer)
                             save(cx);
                             cx.refresh_windows();
                         }),

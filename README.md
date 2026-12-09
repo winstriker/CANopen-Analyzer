@@ -86,6 +86,11 @@ The macOS app is not notarized. After downloading, run
 `xattr -dr com.apple.quarantine "CANopen Transceiver.app"` once. The Linux build needs glibc 2.39
 or newer (Ubuntu 24.04, Debian 13, Fedora 40).
 
+With Preferences → Updates on, the app checks the latest GitHub release at startup and offers to
+download and install it, then restart. It looks for the archive names above, so keep them when
+changing the workflow. It replaces the app (the whole `.app` on macOS) where it is, so that folder
+must be writable; `canopen-emulator` is not updated.
+
 ## Limits
 
 SDO block transfer (optional in CiA 301), EDS/DCF import and PDO mapping are not implemented; PDO

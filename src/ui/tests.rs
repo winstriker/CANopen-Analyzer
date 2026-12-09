@@ -1015,3 +1015,53 @@ async fn cards_detach_and_come_back(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!detached(cx, Section::SdoJobs) && windows(cx) == 1);
 }
+
+#[gpui_kit::test]
+async fn update_dialog(cx: &mut TestAppContext) {
+    use super::updater::Updater;
+    use canopen_transceiver::update::Release;
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    cx.update(gpui_kit::init);
+    cx.update(super::init);
+    let (handle, main) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Main::new(window, cx))
+            })
+        })
+        .await
+        .expect("open window");
+    // Off in the preferences (the default): no check
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| m.check_updates(true, window, cx))
+    })
+    .unwrap();
+    cx.update(|cx| assert!(matches!(main.read(cx).updater, Updater::Idle)));
+    assert!(!dialog_open(handle, cx));
+
+    let release = Release {
+        version: "9.0.0".into(),
+        page: "https://example.com/notes".into(),
+        url: "https://example.com/app.zip".into(),
+        size: 1000,
+    };
+    let states = [
+        Updater::Available(release.clone()),
+        Updater::Downloading(release.clone(), Arc::new(AtomicU64::new(400))),
+        Updater::Installed(release, "/nowhere".into()),
+    ];
+    for state in states {
+        cx.update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| {
+                m.updater = state;
+                m.open_update_dialog(window, cx) // replaces the open one
+            })
+        })
+        .unwrap();
+        assert!(dialog_open(handle, cx));
+    }
+    // One dialog: closing it leaves none
+    click(handle, cx, "update-close");
+    assert!(!dialog_open(handle, cx));
+}
