@@ -15,7 +15,7 @@ fn main() {
             ui::init(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some("CANopen Transceiver".into()),
+                    title: Some(concat!("CANopen Transceiver - v", env!("CARGO_PKG_VERSION")).into()),
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
