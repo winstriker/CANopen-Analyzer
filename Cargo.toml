@@ -1,6 +1,6 @@
 [package]
 name = "canopen-analyzer"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Desktop CANopen (CiA 301) analyzer: SDO, PDO, NMT, SYNC and an emulated node"
 
